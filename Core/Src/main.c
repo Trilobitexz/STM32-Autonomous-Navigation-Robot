@@ -482,26 +482,26 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /* Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, IN1_PIN_Pin|IN2_PIN_Pin|IN3_PIN_Pin|IN4_PIN_Pin
-                          |IN5_PIN_Pin|IN6_PIN_Pin|Trig_Pin, GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOB, IN7_PIN_Pin|IN8_PIN_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                          |GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8|GPIO_PIN_9, GPIO_PIN_RESET);
 
   /* 馬達方向 (PC0~PC3, PC8, PC9) 與超音波 Trig (PC10) */
-  GPIO_InitStruct.Pin = IN1_PIN_Pin|IN2_PIN_Pin|IN3_PIN_Pin|IN4_PIN_Pin
-                       |IN5_PIN_Pin|IN6_PIN_Pin|Trig_Pin;
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                       |GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* 超音波 Echo (PC11) */
-  GPIO_InitStruct.Pin = Echo_Pin;
+  GPIO_InitStruct.Pin = GPIO_PIN_11;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(Echo_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* 馬達方向 (PB8, PB9) */
-  GPIO_InitStruct.Pin = IN7_PIN_Pin|IN8_PIN_Pin;
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -513,6 +513,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 }
+
+
+
 
 /**
   * @brief  This function is executed in case of error occurrence.
