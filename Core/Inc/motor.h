@@ -15,10 +15,10 @@ extern TIM_HandleTypeDef htim5; // 右前輪 (FR) 編碼器
 #define ENCODER_PPR     585.0f
 
 // 編碼器方向極性修正：若前進時某輪讀值為負，將該輪改為 -1
-#define ENC_DIR_FL       1
-#define ENC_DIR_RL       1
-#define ENC_DIR_FR       1
-#define ENC_DIR_RR       1
+#define ENC_DIR_FL  -1
+#define ENC_DIR_RL  -1
+#define ENC_DIR_FR   1
+#define ENC_DIR_RR   1
 
 // 基礎開迴圈控制 (speed 範圍 0 ~ 1000，對應 0% ~ 100% PWM)
 void Set_Motor(uint8_t motor_id, int8_t dir, uint16_t speed);

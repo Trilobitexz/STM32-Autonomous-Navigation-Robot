@@ -56,28 +56,29 @@ void Set_Motor(uint8_t motor_id, int8_t dir, uint16_t speed) {
     if (speed > 1000U) speed = 1000U;
 
     switch (motor_id) {
-        case 1: // 左前 FL
-            port1 = IN1_PORT; pin1 = IN1_PIN;
-            port2 = IN2_PORT; pin2 = IN2_PIN;
-            timer_channel = TIM_CHANNEL_4; // PA11
-            break;
-        case 2: // 左後 RL
-            port1 = IN5_PORT; pin1 = IN5_PIN;
-            port2 = IN6_PORT; pin2 = IN6_PIN;
-            timer_channel = TIM_CHANNEL_2; // PA9
-            break;
-        case 3: // 右前 FR
-            port1 = IN3_PORT; pin1 = IN3_PIN;
-            port2 = IN4_PORT; pin2 = IN4_PIN;
-            timer_channel = TIM_CHANNEL_3; // PA10
-            break;
-        case 4: // 右後 RR
-            port1 = IN7_PORT; pin1 = IN7_PIN;
-            port2 = IN8_PORT; pin2 = IN8_PIN;
-            timer_channel = TIM_CHANNEL_1; // PA8
-            break;
-        default: return;
-    }
+            case 1: // 左前 FL
+                port1 = IN1_PORT; pin1 = IN1_PIN;
+                port2 = IN2_PORT; pin2 = IN2_PIN;
+                timer_channel = TIM_CHANNEL_4; // PA11
+                break;
+            case 2: // 左後 RL (與原本 case 4 對調)
+                port1 = IN7_PORT; pin1 = IN7_PIN;
+                port2 = IN8_PORT; pin2 = IN8_PIN;
+                timer_channel = TIM_CHANNEL_1; // PA8
+                break;
+            case 3: // 右前 FR
+                port1 = IN3_PORT; pin1 = IN3_PIN;
+                port2 = IN4_PORT; pin2 = IN4_PIN;
+                timer_channel = TIM_CHANNEL_3; // PA10
+                break;
+            case 4: // 右後 RR (與原本 case 2 對調)
+                port1 = IN5_PORT; pin1 = IN5_PIN;
+                port2 = IN6_PORT; pin2 = IN6_PIN;
+                timer_channel = TIM_CHANNEL_2; // PA9
+                break;
+            default:
+                return;
+        }
 
     if (dir == 1) {
         HAL_GPIO_WritePin(port1, pin1, GPIO_PIN_SET);
