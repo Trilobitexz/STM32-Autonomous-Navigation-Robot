@@ -1,10 +1,9 @@
 function live_pid_plot()
-% Download the completed 10-second STM32 Flash log over the Nucleo USB VCP,
-% save it as CSV, and plot the line-following and four wheel-speed loops.
+% Download the completed 10-second STM32 Flash log over the Nucleo USB VCP
+% and plot the line-following and four wheel-speed loops without writing a file.
 
 portName = "COM3";
 baudRate = 115200;
-logFolder = "C:\stm32\STM32-Autonomous-Navigation-Robot";
 columnNames = ["t_ms", "dist_cm", "track_bits", "line_error", "turn_rpm", ...
     "fl_target_rpm", "fl_rpm", "rl_target_rpm", "rl_rpm", ...
     "fr_target_rpm", "fr_rpm", "rr_target_rpm", "rr_rpm"];
@@ -48,17 +47,15 @@ if endMarker ~= "#DUMP_END"
     error("STM32 log transfer did not finish cleanly: %s", endMarker);
 end
 
-logName = "pid_log_" + string(datetime("now", "Format", "yyyyMMdd_HHmmss")) + ".csv";
-logPath = fullfile(logFolder, logName);
 telemetry = array2table(data, "VariableNames", cellstr(columnNames));
-writetable(telemetry, logPath);
+assignin('base', 'pidTelemetry', telemetry);
 writeline(device, "ACK");
 ack = strip(readline(device));
 if ack ~= "#ACK_OK"
     error("STM32 did not confirm log release: %s", ack);
 end
 clear device;
-disp("Telemetry saved to " + logPath);
+disp("Telemetry downloaded to MATLAB variable pidTelemetry; no file was written.");
 
 timeSeconds = data(:, 1) / 1000;
 figureLine = figure("Name", "Line Following", "Color", "w");

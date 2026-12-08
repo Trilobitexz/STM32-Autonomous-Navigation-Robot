@@ -17,7 +17,7 @@
   * Nucleo 藍色按鈕 **B1 (`PC13`)**（約 30ms 穩定判斷）開始 10 秒循跡測試；測試中再次按下會立即停車並保留已記錄資料。
 * **10 秒 PID 測試與 MATLAB 繪圖 (USART2)**：
   * 上電後先保持停止，確認 B1 已放開後才啟用按鈕；按下 B1 開始循跡測試，10 秒後自動停車。運行中再按 B1 可提早停止。
-  * 韌體每 100ms 將循跡與四輪目標／實際 RPM 暫存於 RAM，停車後寫入 STM32 內部 Flash Sector 7。之後 MATLAB 透過 USB VCP 傳送 `DUMP` 下載資料、存成 CSV，再以 `ACK` 確認完成。
+  * 韌體每 100ms 將循跡與四輪目標／實際 RPM 暫存於 RAM，停車後寫入 STM32 內部 Flash Sector 7。之後 MATLAB 透過 USB VCP 傳送 `DUMP` 下載資料、畫圖，並以 `ACK` 確認完成；資料保留在 MATLAB 工作區變數 `pidTelemetry`，不建立 CSV 檔。
   * Flash 記錄可在斷電後保留；下一次測試前須先成功下載並確認。USART2 設為 115200 bps，測試時不要連接 ZS-040 的 RXD/TXD。
 
 ---
@@ -83,10 +83,10 @@ STM32-Autonomous-Navigation-Robot/
 │   │   └── sensor.h        # DWT 計時、感測器讀取與通用 PID 控制器結構體宣告
 │   └── Src/
 │       ├── main.c          # 雙環 PID、10 秒按鈕測試、Flash 遙測記錄與 UART 下載
-│       ├── motor.c         # L298N 驅動、四輪編碼器測速、速度 PI 控制實作
+│       ├── motor.c         # L298N 驅動、四輪編碼器測速、速度 PID 控制實作
 │       └── sensor.c        # DWT 微秒延遲、5 路誤差加權演算法、HC-SR04 測距與 PID 核心
 ├── matlab/
-│   └── live_pid_plot.m     # 從 USB VCP 下載記錄、繪圖並輸出 CSV
+│   └── live_pid_plot.m     # 從 USB VCP 下載記錄到 MATLAB 工作區並繪圖
 └── STM32-Autonomous-Navigation-Robot.ioc  # STM32CubeMX 硬體周邊配置檔
 ```
 
@@ -96,9 +96,9 @@ STM32-Autonomous-Navigation-Robot/
 
 | 控制迴圈 / 模組 | 現行參數設定 | 備註 |
 | :--- | :--- | :--- |
-| **直行基準轉速 (`BASE_RPM`)** | `85.0 RPM` | 避障轉速 `AVOID_RPM = 75.0 RPM` |
-| **外環循跡 PID (`line_pid`)** | `Kp = 36.0`, `Ki = 0.0`, `Kd = 1.0` | 首輪減少直線來回修正；輸出限幅維持 `±120 RPM`，需以新記錄確認 |
-| **內環轉速 PID (`wheel_pid[4]`)** | 基準 `Kp = 4.0`, `Ki = 6.5`, `Kd = 0.02`；各輪倍率陣列：`Kp=2.0`, `Ki=1.0`, `Kd=1.0` | D 項以實際 RPM 微分，含積分抗飽和與約 40 ms 轉速低通濾波；新數值需用下一輪記錄確認 |
+| **直行基準轉速 (`BASE_RPM`)** | `150.0 RPM` | 避障轉速 `AVOID_RPM = 75.0 RPM`；一般循跡目標為 `BASE_RPM ± turn_rpm`，目前未另設輪速目標上限；依 `turn_rpm` 的 ±120 RPM 限幅，理論目標範圍為 30–270 RPM |
+| **外環循跡 PID (`line_pid`)** | `Kp = 40.0`, `Ki = 0.5`, `Kd = 1.0` | 輸出限幅 `±120 RPM`；需用新一輪記錄確認直線修正幅度 |
+| **內環轉速 PID (`wheel_pid[4]`)** | 基準 `Kp = 4.0`, `Ki = 6.5`, `Kd = 0.02`；目前各輪倍率：`Kp=2.0`, `Ki=1.0`, `Kd=0.5` | D 項以實際 RPM 微分，含積分抗飽和與約 40 ms 轉速低通濾波 |
 | **避障觸發與繞行圈數** | 距離 `< 18.0 cm` (連續 2 次) | 左移 `1.2` 圈 $\rightarrow$ 前進 `1.8` 圈 $\rightarrow$ 右移尋線上限 `2.2` 圈 |
 
 ---
@@ -118,9 +118,9 @@ STM32-Autonomous-Navigation-Robot/
 1. 先 Build 並燒錄韌體。測試時拔除 ZS-040 的 `RXD`/`TXD`，避免共用 USART2。運行期間 Nucleo 必須持續有電；可先保持 USB 連接。
 2. 將車放在循跡路線起點並清出前方空間。確認 B1 已放開，再按一下板載藍色 B1；車會運行 10 秒後自動停車，運行中再按 B1 可提早停車。
 3. 車停下後，韌體會把記錄寫入 Flash；此時可拔除 USB，之後再接回電腦下載。確認 `matlab/live_pid_plot.m` 的 `portName`（預設 `COM3`），執行 `live_pid_plot`。
-4. MATLAB 會送出 `DUMP` 下載 STM32 內部 Flash 的記錄，然後產生循跡誤差圖、四輪目標／實際轉速圖及 MAE/RMSE 摘要。CSV 存在專案根目錄 `C:\stm32\STM32-Autonomous-Navigation-Robot`。
+4. MATLAB 會送出 `DUMP` 下載 STM32 內部 Flash 的記錄，產生循跡誤差圖、四輪目標／實際轉速圖及 MAE/RMSE 摘要。資料放在 MATLAB 工作區的 `pidTelemetry` 變數，不會寫入 CSV 檔。
 
-每次記錄約 100 筆、間隔 100ms。若要在 USB 拔除期間運行，Nucleo 仍需由另一個合規電源供電；單獨拔掉唯一的 USB 電源，車不會運作。STM32F446RE 的最後一個 128 KB Flash Sector 專供遙測記錄使用，linker 已將程式可用區限制在前 384 KB。MATLAB 成功存檔並回傳確認後，STM32 才清除記錄並允許下一次 B1 測試。
+每次記錄約 100 筆、間隔 100ms。若要在 USB 拔除期間運行，Nucleo 仍需由另一個合規電源供電；單獨拔掉唯一的 USB 電源，車不會運作。STM32F446RE 的最後一個 128 KB Flash Sector 專供遙測記錄使用，linker 已將程式可用區限制在前 384 KB。MATLAB 收到完整記錄並回傳 `ACK` 後，STM32 才清除記錄並允許下一次 B1 測試。
 
 ---
 
@@ -133,7 +133,7 @@ STM32-Autonomous-Navigation-Robot/
 * [x] 修復超音波阻塞造成的 `dt` 時間基準誤差，實現平滑轉速收斂
 * [x] 整合編碼器圈數精準避障程序與 4 秒防卡死保護
 * [x] 整合板載藍色按鈕 (`PC13`) 啟動 10 秒測試與運行中急停
-* [x] 加入 USART2 Flash 遙測下載與 MATLAB 離線 PID 繪圖／CSV 匯出
+* [x] 加入 USART2 Flash 遙測下載與 MATLAB 離線 PID 繪圖
 * [x] 完成基本循跡與正常行駛
 * [ ] 實機確認 Nucleo USB VCP (COM3, 115200 bps) 與 MATLAB 遙測接收
 * [ ] 完成實際場地 TCRT5000 離地高度與可變電阻黑白門檻校準
