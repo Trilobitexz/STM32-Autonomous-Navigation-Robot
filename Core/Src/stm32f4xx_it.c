@@ -200,4 +200,17 @@ void SysTick_Handler(void)
 
 /* USER CODE BEGIN 1 */
 
+extern UART_HandleTypeDef huart2;
+extern UART_HandleTypeDef huart5;
+
+void USART2_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart2);
+}
+
+void UART5_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart5);
+}
+
 /* USER CODE END 1 */

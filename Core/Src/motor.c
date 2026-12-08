@@ -31,10 +31,17 @@
 static PID_Controller wheel_pid[4];
 static float   target_rpm[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
 static float   current_rpm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+static float   previous_measured_rpm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 static uint16_t last_enc[4]   = {0, 0, 0, 0};
 static int32_t  odom_pulse[4] = {0, 0, 0, 0};
 
 static const int8_t enc_dir[4] = {ENC_DIR_FL, ENC_DIR_RL, ENC_DIR_FR, ENC_DIR_RR};
+// First-pass per-wheel trim: a settled 85 RPM log window showed left wheels
+// above target and the right pair below target; confirm with the next fixed run.
+static const float wheel_kp_scale[4] = {1.5f, 1.5f, 1.5f, 1.5f};
+static const float wheel_ki_scale[4] = {1.0f, 1.0f, 1.2f, 1.2f};
+static const float wheel_kd_scale[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+#define WHEEL_RPM_FILTER_TAU_S  0.04f
 
 // 取得對應輪子的編碼器計數值
 static uint16_t Read_Raw_Encoder(uint8_t idx) {
@@ -129,30 +136,72 @@ void Car_Strafe_Right(uint16_t speed) {
     Set_Motor(3, -1, speed); Set_Motor(4, 1, speed);
 }
 
+static float Wheel_PID_Compute(PID_Controller *pid, float error,
+                               float measured_rpm, uint8_t wheel_idx, float dt) {
+    if (dt <= 0.0f) return 0.0f;
+
+    float p_out = pid->Kp * error;
+    // 微分作用於回授轉速，避免目標 RPM 改變時產生 derivative kick。
+    float measurement_derivative =
+        (measured_rpm - previous_measured_rpm[wheel_idx]) / dt;
+    float d_out = -pid->Kd * measurement_derivative;
+    previous_measured_rpm[wheel_idx] = measured_rpm;
+
+    float candidate_integral = pid->integral + error * dt;
+    if (candidate_integral > pid->integral_limit) {
+        candidate_integral = pid->integral_limit;
+    } else if (candidate_integral < -pid->integral_limit) {
+        candidate_integral = -pid->integral_limit;
+    }
+
+    float candidate_output = p_out + pid->Ki * candidate_integral + d_out;
+    uint8_t drives_further_into_saturation =
+        (candidate_output > pid->output_limit && error > 0.0f) ||
+        (candidate_output < -pid->output_limit && error < 0.0f);
+    if (!drives_further_into_saturation) {
+        pid->integral = candidate_integral;
+    }
+
+    pid->prev_error = error;
+    float output = p_out + pid->Ki * pid->integral + d_out;
+    if (output > pid->output_limit) output = pid->output_limit;
+    else if (output < -pid->output_limit) output = -pid->output_limit;
+    return output;
+}
+
 /* ----------------- 四輪轉速 PID 閉迴圈控制 ----------------- */
 void Motor_PID_Init(float kp, float ki, float kd) {
     for (int i = 0; i < 4; i++) {
-        // 輸出範圍 -1000 ~ +1000 (對應 Set_Motor 佔空比)
-        PID_Init(&wheel_pid[i], kp, ki, kd, 400.0f, 1000.0f);
+        // 限制積分項，避免加減速與轉向時累積過多 PWM 輸出。
+        PID_Init(&wheel_pid[i], kp * wheel_kp_scale[i],
+                 ki * wheel_ki_scale[i], kd * wheel_kd_scale[i],
+                 100.0f, 1000.0f);
         last_enc[i] = Read_Raw_Encoder(i);
         odom_pulse[i] = 0;
         target_rpm[i] = 0.0f;
         current_rpm[i] = 0.0f;
+        previous_measured_rpm[i] = 0.0f;
     }
 }
 
 void Motor_PID_Reset(void) {
     for (int i = 0; i < 4; i++) {
         PID_Reset(&wheel_pid[i]);
+        current_rpm[i] = 0.0f;
+        previous_measured_rpm[i] = 0.0f;
         last_enc[i] = Read_Raw_Encoder(i);
     }
 }
 
 void Car_Set_Target_RPM(float fl_rpm, float rl_rpm, float fr_rpm, float rr_rpm) {
-    target_rpm[0] = fl_rpm;
-    target_rpm[1] = rl_rpm;
-    target_rpm[2] = fr_rpm;
-    target_rpm[3] = rr_rpm;
+    const float requested[4] = {fl_rpm, rl_rpm, fr_rpm, rr_rpm};
+    for (int i = 0; i < 4; i++) {
+        if ((target_rpm[i] > 1.0f && requested[i] < -1.0f) ||
+            (target_rpm[i] < -1.0f && requested[i] > 1.0f)) {
+            PID_Reset(&wheel_pid[i]);
+        }
+        target_rpm[i] = requested[i];
+    }
 }
 
 void Car_Set_Target_Diff_RPM(float left_rpm, float right_rpm) {
@@ -168,18 +217,22 @@ void Motor_Update_Speed_PID(float dt) {
         last_enc[i] = now_cnt;
         odom_pulse[i] += delta;
 
-        // 換算目前轉速 (RPM) = (delta / 585) * (60 / dt)
-        current_rpm[i] = ((float)delta / ENCODER_PPR) * (60.0f / dt);
+        // 20 ms 的脈衝差分會有量化抖動；先做約 40 ms 時間常數的低通濾波。
+        float raw_rpm = ((float)delta / ENCODER_PPR) * (60.0f / dt);
+        float alpha = dt / (WHEEL_RPM_FILTER_TAU_S + dt);
+        current_rpm[i] += alpha * (raw_rpm - current_rpm[i]);
 
         // 若目標速度幾乎為 0，直接煞停避免抖動
         if (target_rpm[i] > -1.0f && target_rpm[i] < 1.0f) {
             PID_Reset(&wheel_pid[i]);
+            previous_measured_rpm[i] = current_rpm[i];
             Set_Motor(i + 1, 0, 0);
             continue;
         }
 
         float error = target_rpm[i] - current_rpm[i];
-        float pwm_out = PID_Compute(&wheel_pid[i], error, dt);
+        float pwm_out = Wheel_PID_Compute(&wheel_pid[i], error,
+                                          current_rpm[i], (uint8_t)i, dt);
 
         if (pwm_out >= 0.0f) {
             Set_Motor(i + 1, 1, (uint16_t)pwm_out);
@@ -203,6 +256,11 @@ int32_t Motor_Get_Avg_Abs_Pulses(void) {
         sum += labs(odom_pulse[i]);
     }
     return sum / 4;
+}
+
+float Motor_Get_Target_RPM(uint8_t motor_id) {
+    if (motor_id < 1 || motor_id > 4) return 0.0f;
+    return target_rpm[motor_id - 1];
 }
 
 float Motor_Get_Wheel_RPM(uint8_t motor_id) {

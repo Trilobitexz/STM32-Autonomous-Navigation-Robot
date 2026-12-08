@@ -15,6 +15,7 @@
 #include "motor.h"
 #include "sensor.h"
 #include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private define ------------------------------------------------------------*/
@@ -25,7 +26,7 @@
 #define TRACK_BLACK_IS_ZERO      1
 
 // --- 2. 速度與控制週期設定 (保留目前完美的循跡參數) ---
-#define BASE_RPM                 85.0f   // 直行基準轉速
+#define BASE_RPM                 150.0f   // 直行基準轉速
 #define TURN_90_RPM              65.0f   // 90 度直角原地旋轉轉速
 #define RECOVER_RPM              60.0f   // 衝出線(全白)時的找線旋轉轉速
 #define AVOID_RPM                75.0f   // 避障橫移與前進轉速
@@ -33,7 +34,7 @@
 // --- 3. 90 度轉彎微調參數 (單位: ms) ---
 #define TURN_90_NUDGE_MS         60      // 偵測到直角後先直走的時間 (對齊轉角)
 #define TURN_90_BLIND_MS         220     // 起轉盲區時間 (避免壓在舊線上提早結束)
-#define TURN_90_TIMEOUT_MS       1200    // 最長旋轉保護時間 (防卡死)
+#define TURN_90_TIMEOUT_MS       1500    // 最長旋轉保護時間 (防卡死)
 
 // --- 4. 超音波避障設定 ---
 #define ENABLE_ULTRASONIC_AVOID  1       // 1 = 開啟避障, 0 = 關閉
@@ -42,6 +43,15 @@
 #define AVOID_STRAFE_MS          700     // 向左橫移閃避時間 (依障礙物寬度調整)
 #define AVOID_PASS_MS            900     // 前進繞過時間 (依障礙物長度調整)
 #define AVOID_RETURN_TIMEOUT_MS  1500    // 向右橫移找回黑線最長時間
+#define TEST_RUN_DURATION_MS     10000U  // 按下 B1 後執行 10 秒
+#define TELEMETRY_INTERVAL_MS    100U   // 記錄頻率 10 Hz
+#define TELEMETRY_MAX_SAMPLES    ((TEST_RUN_DURATION_MS / TELEMETRY_INTERVAL_MS) + 2U)
+#define FLASH_LOG_BASE_ADDRESS  0x08060000UL  // 保留 STM32F446RE Sector 7
+#define FLASH_LOG_SECTOR_BYTES  0x00020000UL  // Sector 7: 128 KB
+#define FLASH_LOG_MAGIC         0x5049444CUL
+#define FLASH_LOG_VERSION       1U
+// 設為 1 可暫時使用 Nucleo USB VCP 經 USART2/UART5 橋接 HC-05 AT 指令；平常保持 0。
+#define ENABLE_HC05_AT_BRIDGE     0
 /* USER CODE END PD */
 
 /* Private variables ---------------------------------------------------------*/
@@ -52,12 +62,38 @@ TIM_HandleTypeDef htim4; // 左後輪 (RL) 編碼器
 TIM_HandleTypeDef htim5; // 右前輪 (FR) 編碼器
 
 UART_HandleTypeDef huart2;
+UART_HandleTypeDef huart5;
 
 /* USER CODE BEGIN PV */
 PID_Controller line_pid;
 float   last_line_error = 0.0f;
 float   last_dist_cm    = 99.0f;
-uint8_t car_running     = 1;     // 1 = 運行中, 0 = 停止 (若想上電先停著按了才跑，改為 0)
+uint8_t car_running     = 0;     // 上電先停車，放開 B1 後按下才開始 10 秒測試
+
+typedef struct {
+    uint32_t t_ms;
+    float dist_cm;
+    uint8_t track_bits;
+    float line_error;
+    float turn_rpm;
+    float target_rpm[4];
+    float measured_rpm[4];
+} RunLogSample;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_count;
+} FlashLogHeader;
+
+static RunLogSample run_log[TELEMETRY_MAX_SAMPLES];
+static uint16_t run_log_count = 0U;
+static uint8_t run_log_ready = 0U;
+static uint32_t run_started_tick = 0U;
+static uint32_t run_last_sample_tick = 0U;
+static uint8_t telemetry_track_bits = 0U;
+static float telemetry_line_error = 0.0f;
+static float telemetry_turn_rpm = 0.0f;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -69,6 +105,10 @@ static void MX_TIM3_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_USART2_UART_Init(void);
+#if ENABLE_HC05_AT_BRIDGE
+static void MX_UART5_Init(void);
+static void HC05_AT_Bridge(void);
+#endif
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
@@ -79,32 +119,373 @@ int _write(int file, char *ptr, int len) {
     return len;
 }
 
-// 偵測藍色按鈕 (PC13) 按下事件（內建 200ms 防彈跳，不阻塞主迴圈）
+// 偵測藍色按鈕 (PC13) 按下事件（需穩定 30ms，不阻塞主迴圈）
 static uint8_t Check_Blue_Button_Pressed(void) {
-    static uint8_t  last_state = 1;
-    static uint32_t last_press_tick = 0;
+    static uint8_t  initialized = 0U;
+    static uint8_t  last_raw_state = 0U;
+    static uint8_t  stable_pressed = 0U;
+    static uint8_t  armed = 0U;
+    static uint32_t raw_state_since = 0U;
 
-    uint8_t  cur_state = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET) ? 0 : 1;
+    // Nucleo-F446RE B1 (PC13) is active-high: pressed = GPIO_PIN_SET.
+    uint8_t pressed = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET) ? 1U : 0U;
     uint32_t now = HAL_GetTick();
 
-    if (last_state == 1 && cur_state == 0 && (now - last_press_tick > 200)) {
-        last_press_tick = now;
-        last_state = cur_state;
-        return 1;
+    // Capture the boot level without treating it as a press. Require a stable
+    // released level before arming, so a floating/high PC13 cannot auto-start.
+    if (!initialized) {
+        initialized = 1U;
+        last_raw_state = pressed;
+        stable_pressed = pressed;
+        raw_state_since = now;
+        return 0U;
     }
-    last_state = cur_state;
-    return 0;
+
+    if (pressed != last_raw_state) {
+        last_raw_state = pressed;
+        raw_state_since = now;
+    }
+
+    if (pressed != stable_pressed && (now - raw_state_since) >= 30U) {
+        stable_pressed = pressed;
+        if (!stable_pressed) {
+            armed = 1U;
+        } else if (armed) {
+            return 1U;
+        }
+    }
+
+    if (!stable_pressed && !armed && (now - raw_state_since) >= 50U) armed = 1U;
+    return 0U;
 }
 
-// 立即急停並重置內外環 PID
-static void Emergency_Stop(void) {
-    car_running = 0;
+static const FlashLogHeader *Get_Flash_Log_Header(void) {
+    return (const FlashLogHeader *)FLASH_LOG_BASE_ADDRESS;
+}
+
+static uint8_t Load_Flash_Log(void) {
+    const FlashLogHeader *header = Get_Flash_Log_Header();
+    if (header->magic != FLASH_LOG_MAGIC ||
+        header->version != FLASH_LOG_VERSION ||
+        header->sample_count == 0U ||
+        header->sample_count > TELEMETRY_MAX_SAMPLES) {
+        return 0U;
+    }
+    run_log_count = (uint16_t)header->sample_count;
+    return 1U;
+}
+
+static HAL_StatusTypeDef Erase_Flash_Log_Sector(void) {
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t sector_error = 0xFFFFFFFFU;
+    erase.TypeErase = FLASH_TYPEERASE_SECTORS;
+    erase.Banks = FLASH_BANK_1;
+    erase.Sector = FLASH_SECTOR_7;
+    erase.NbSectors = 1U;
+    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+
+    HAL_FLASH_Unlock();
+    HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&erase, &sector_error);
+    HAL_FLASH_Lock();
+    return status;
+}
+
+static HAL_StatusTypeDef Save_Run_Log_To_Flash(void) {
+    if (run_log_count == 0U ||
+        (sizeof(FlashLogHeader) + ((size_t)run_log_count * sizeof(RunLogSample))) > FLASH_LOG_SECTOR_BYTES) {
+        return HAL_ERROR;
+    }
+
+    HAL_StatusTypeDef status = HAL_OK;
+    uint32_t address = FLASH_LOG_BASE_ADDRESS + (uint32_t)sizeof(FlashLogHeader);
+    uint32_t word_count = ((uint32_t)run_log_count * (uint32_t)sizeof(RunLogSample)) / sizeof(uint32_t);
+    const uint8_t *sample_bytes = (const uint8_t *)run_log;
+
+    HAL_FLASH_Unlock();
+    for (uint32_t i = 0U; i < word_count; i++) {
+        uint32_t word;
+        memcpy(&word, sample_bytes + (i * sizeof(uint32_t)), sizeof(word));
+        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address, word);
+        if (status != HAL_OK) break;
+        address += sizeof(uint32_t);
+    }
+
+    // 寫入資料與標頭後才寫 magic，避免掉電時把不完整記錄視為有效。
+    if (status == HAL_OK) {
+        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                   FLASH_LOG_BASE_ADDRESS + sizeof(uint32_t),
+                                   FLASH_LOG_VERSION);
+    }
+    if (status == HAL_OK) {
+        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                   FLASH_LOG_BASE_ADDRESS + 2U * sizeof(uint32_t),
+                                   run_log_count);
+    }
+    if (status == HAL_OK) {
+        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                   FLASH_LOG_BASE_ADDRESS,
+                                   FLASH_LOG_MAGIC);
+    }
+    HAL_FLASH_Lock();
+    return status;
+}
+
+static HAL_StatusTypeDef Invalidate_Flash_Log(void) {
+    HAL_FLASH_Unlock();
+    HAL_StatusTypeDef status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                                  FLASH_LOG_BASE_ADDRESS, 0U);
+    HAL_FLASH_Lock();
+    return status;
+}
+
+// 停車並將記錄保存到專用 Flash 區，等待 MATLAB 下載。
+static void Finish_Test_Run(void) {
+    if (!car_running && run_log_ready) return;
+    car_running = 0U;
     Car_Stop();
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     PID_Reset(&line_pid);
     Motor_PID_Reset();
-    printf(">>> CAR STOPPED (Press Blue Button to Resume)\r\n");
+    run_log_ready = (Save_Run_Log_To_Flash() == HAL_OK) ? 1U : 0U;
+    if (!run_log_ready) printf("#FLASH_ERROR,SAVE\r\n");
 }
+
+static uint8_t Run_Time_Expired(void) {
+    if (!car_running) return 1U;
+    if ((HAL_GetTick() - run_started_tick) >= TEST_RUN_DURATION_MS) {
+        Finish_Test_Run();
+        return 1U;
+    }
+    return 0U;
+}
+
+static size_t Append_Csv_Fixed2(char *buffer, size_t capacity, size_t used, float value) {
+    if (used >= capacity) return capacity;
+
+    int32_t scaled = (int32_t)(value * 100.0f);
+    uint32_t magnitude = (scaled < 0)
+        ? (uint32_t)(-(int64_t)scaled)
+        : (uint32_t)scaled;
+    int written = snprintf(buffer + used, capacity - used, ",%s%lu.%02lu",
+                           (scaled < 0) ? "-" : "",
+                           (unsigned long)(magnitude / 100U),
+                           (unsigned long)(magnitude % 100U));
+    if (written < 0 || (size_t)written >= capacity - used) return capacity;
+    return used + (size_t)written;
+}
+
+static int Format_PID_Telemetry(char *row, size_t capacity,
+                                const RunLogSample *sample) {
+    int written = snprintf(row, capacity, "%lu", (unsigned long)sample->t_ms);
+    if (written < 0 || (size_t)written >= capacity) return -1;
+    size_t used = (size_t)written;
+
+    used = Append_Csv_Fixed2(row, capacity, used, sample->dist_cm);
+    if (used >= capacity) return -1;
+    written = snprintf(row + used, capacity - used, ",%u", (unsigned int)sample->track_bits);
+    if (written < 0 || (size_t)written >= capacity - used) return -1;
+    used += (size_t)written;
+
+    const float values[] = {
+        sample->line_error, sample->turn_rpm,
+        sample->target_rpm[0], sample->measured_rpm[0],
+        sample->target_rpm[1], sample->measured_rpm[1],
+        sample->target_rpm[2], sample->measured_rpm[2],
+        sample->target_rpm[3], sample->measured_rpm[3]
+    };
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        used = Append_Csv_Fixed2(row, capacity, used, values[i]);
+        if (used >= capacity) return -1;
+    }
+
+    if (used + 2U > capacity) return -1;
+    row[used++] = '\r';
+    row[used++] = '\n';
+    return (int)used;
+}
+
+static void Capture_Run_Telemetry(void) {
+    uint32_t now = HAL_GetTick();
+    if (!car_running || run_log_count >= TELEMETRY_MAX_SAMPLES ||
+        (now - run_last_sample_tick) < TELEMETRY_INTERVAL_MS) return;
+
+    run_last_sample_tick = now;
+    RunLogSample *sample = &run_log[run_log_count++];
+    sample->t_ms = now - run_started_tick;
+    sample->dist_cm = last_dist_cm;
+    sample->track_bits = telemetry_track_bits;
+    sample->line_error = telemetry_line_error;
+    sample->turn_rpm = telemetry_turn_rpm;
+    for (uint8_t i = 0U; i < 4U; i++) {
+        sample->target_rpm[i] = Motor_Get_Target_RPM((uint8_t)(i + 1U));
+        sample->measured_rpm[i] = Motor_Get_Wheel_RPM((uint8_t)(i + 1U));
+    }
+}
+
+static void Update_Motors_And_Log(float dt) {
+    Motor_Update_Speed_PID(dt);
+    Capture_Run_Telemetry();
+}
+
+static void Dump_Run_Log(void) {
+    static const char header[] =
+        "t_ms,dist_cm,track_bits,line_error,turn_rpm,fl_target_rpm,fl_rpm,"
+        "rl_target_rpm,rl_rpm,fr_target_rpm,fr_rpm,rr_target_rpm,rr_rpm\r\n";
+    char line[32];
+    int n;
+
+    if (car_running || !run_log_ready || run_log_count == 0U) {
+        const char *message = car_running ? "#DUMP_ERROR,RUNNING\r\n" : "#DUMP_ERROR,NO_DATA\r\n";
+        HAL_UART_Transmit(&huart2, (uint8_t *)message, (uint16_t)strlen(message), HAL_MAX_DELAY);
+        if (!car_running && run_log_count == 0U) run_log_ready = 0U;
+        return;
+    }
+
+    n = snprintf(line, sizeof(line), "#DUMP_BEGIN,%u\r\n", (unsigned int)run_log_count);
+    if (n > 0) HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, HAL_MAX_DELAY);
+    HAL_UART_Transmit(&huart2, (uint8_t *)header, (uint16_t)(sizeof(header) - 1U), HAL_MAX_DELAY);
+
+    const RunLogSample *flash_samples =
+        (const RunLogSample *)(FLASH_LOG_BASE_ADDRESS + sizeof(FlashLogHeader));
+    for (uint16_t i = 0U; i < run_log_count; i++) {
+        char row[160];
+        int row_length = Format_PID_Telemetry(row, sizeof(row), &flash_samples[i]);
+        if (row_length > 0) {
+            HAL_UART_Transmit(&huart2, (uint8_t *)row, (uint16_t)row_length, HAL_MAX_DELAY);
+        }
+    }
+    static const char end_marker[] = "#DUMP_END\r\n";
+    HAL_UART_Transmit(&huart2, (uint8_t *)end_marker, (uint16_t)(sizeof(end_marker) - 1U), HAL_MAX_DELAY);
+}
+
+static void Acknowledge_Run_Log(void) {
+    const char *message;
+    if (car_running) {
+        message = "#ACK_ERROR,RUNNING\r\n";
+    } else if (!run_log_ready) {
+        message = "#ACK_ERROR,NO_DATA\r\n";
+    } else if (Invalidate_Flash_Log() != HAL_OK) {
+        message = "#ACK_ERROR,FLASH\r\n";
+    } else {
+        run_log_count = 0U;
+        run_log_ready = 0U;
+        message = "#ACK_OK\r\n";
+    }
+    HAL_UART_Transmit(&huart2, (uint8_t *)message, (uint16_t)strlen(message), HAL_MAX_DELAY);
+}
+
+static void Poll_UART_Command(void) {
+    static char command[16];
+    static uint8_t used = 0U;
+    uint8_t byte;
+
+    if (HAL_UART_Receive(&huart2, &byte, 1U, 0U) != HAL_OK) return;
+    if (byte == '\r') return;
+    if (byte == '\n') {
+        command[used] = '\0';
+        if (strcmp(command, "DUMP") == 0) Dump_Run_Log();
+        else if (strcmp(command, "ACK") == 0) Acknowledge_Run_Log();
+        used = 0U;
+        return;
+    }
+    if (used < (sizeof(command) - 1U)) command[used++] = (char)byte;
+    else used = 0U;
+}
+
+#if ENABLE_HC05_AT_BRIDGE
+#define HC05_BRIDGE_QUEUE_SIZE 128U
+
+typedef struct {
+    uint8_t data[HC05_BRIDGE_QUEUE_SIZE];
+    volatile uint16_t head;
+    volatile uint16_t tail;
+} HC05_BridgeQueue;
+
+static HC05_BridgeQueue usb_to_bt_queue;
+static HC05_BridgeQueue bt_to_usb_queue;
+static uint8_t usart2_rx_byte;
+static uint8_t uart5_rx_byte;
+static uint8_t usart2_tx_byte;
+static uint8_t uart5_tx_byte;
+static volatile uint8_t usart2_tx_busy;
+static volatile uint8_t uart5_tx_busy;
+
+static uint8_t HC05_BridgeQueue_Push(HC05_BridgeQueue *queue, uint8_t byte) {
+    uint16_t next = (uint16_t)((queue->head + 1U) % HC05_BRIDGE_QUEUE_SIZE);
+    if (next == queue->tail) return 0U;
+
+    queue->data[queue->head] = byte;
+    queue->head = next;
+    return 1U;
+}
+
+static uint8_t HC05_BridgeQueue_Pop(HC05_BridgeQueue *queue, uint8_t *byte) {
+    uint16_t tail = queue->tail;
+    if (tail == queue->head) return 0U;
+
+    *byte = queue->data[tail];
+    queue->tail = (uint16_t)((tail + 1U) % HC05_BRIDGE_QUEUE_SIZE);
+    return 1U;
+}
+
+static void HC05_Bridge_ServiceTx(UART_HandleTypeDef *uart,
+                                  HC05_BridgeQueue *queue,
+                                  uint8_t *tx_byte,
+                                  volatile uint8_t *tx_busy) {
+    if (*tx_busy) return;
+    if (!HC05_BridgeQueue_Pop(queue, tx_byte)) return;
+
+    *tx_busy = 1U;
+    if (HAL_UART_Transmit_IT(uart, tx_byte, 1U) != HAL_OK) {
+        *tx_busy = 0U;
+        // Put the byte back at the front if the UART is momentarily busy.
+        uint16_t previous = (uint16_t)((queue->tail + HC05_BRIDGE_QUEUE_SIZE - 1U)
+                                      % HC05_BRIDGE_QUEUE_SIZE);
+        queue->tail = previous;
+        queue->data[previous] = *tx_byte;
+    }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart) {
+    if (uart->Instance == USART2) {
+        (void)HC05_BridgeQueue_Push(&usb_to_bt_queue, usart2_rx_byte);
+        (void)HAL_UART_Receive_IT(&huart2, &usart2_rx_byte, 1U);
+    } else if (uart->Instance == UART5) {
+        (void)HC05_BridgeQueue_Push(&bt_to_usb_queue, uart5_rx_byte);
+        (void)HAL_UART_Receive_IT(&huart5, &uart5_rx_byte, 1U);
+    }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart) {
+    if (uart->Instance == USART2) {
+        usart2_tx_busy = 0U;
+    } else if (uart->Instance == UART5) {
+        uart5_tx_busy = 0U;
+    }
+}
+
+// 暫時把 Nucleo 的 USB VCP (USART2) 與 HC-05 AT UART (UART5) 雙向轉送。
+static void HC05_AT_Bridge(void) {
+    printf("#HC05_AT_BRIDGE_READY,USB_VCP=38400,PC12_TX_PD2_RX=38400\r\n");
+
+    HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+    HAL_NVIC_SetPriority(UART5_IRQn, 5, 0);
+    HAL_NVIC_EnableIRQ(UART5_IRQn);
+
+    if (HAL_UART_Receive_IT(&huart2, &usart2_rx_byte, 1U) != HAL_OK ||
+        HAL_UART_Receive_IT(&huart5, &uart5_rx_byte, 1U) != HAL_OK) {
+        Error_Handler();
+    }
+
+    while (1) {
+        HC05_Bridge_ServiceTx(&huart5, &usb_to_bt_queue,
+                              &uart5_tx_byte, &uart5_tx_busy);
+        HC05_Bridge_ServiceTx(&huart2, &bt_to_usb_queue,
+                              &usart2_tx_byte, &usart2_tx_busy);
+    }
+}
+#endif
 
 // 統一感測器格式：內部運算一律使用「黑線=1、白底=0」
 static uint8_t Get_Normalized_Track(void) {
@@ -123,15 +504,16 @@ static uint8_t Run_PID_Delay(uint32_t duration_ms) {
     uint32_t last_tick = t_start;
     while ((HAL_GetTick() - t_start) < duration_ms) {
         if (Check_Blue_Button_Pressed()) {
-            Emergency_Stop();
+            Finish_Test_Run();
             return 0;
         }
+        if (Run_Time_Expired()) return 0;
         uint32_t now = HAL_GetTick();
         if (now - last_tick >= 20) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            Motor_Update_Speed_PID(actual_dt);
+            Update_Motors_And_Log(actual_dt);
         }
     }
     return 1;
@@ -159,15 +541,18 @@ static void Turn_90_Degree(int8_t dir) {
     // 3. 持續更新內環 PID，直到過了盲區且中間感測器重新壓到黑線
     while ((HAL_GetTick() - t_start) < TURN_90_TIMEOUT_MS) {
         if (Check_Blue_Button_Pressed()) {
-            Emergency_Stop();
+            Finish_Test_Run();
             return;
         }
+        if (Run_Time_Expired()) return;
         uint32_t now = HAL_GetTick();
         if (now - last_tick >= 20) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            Motor_Update_Speed_PID(actual_dt);
+            telemetry_track_bits = Get_Normalized_Track();
+            telemetry_turn_rpm = (dir < 0) ? -TURN_90_RPM : TURN_90_RPM;
+            Update_Motors_And_Log(actual_dt);
 
             if ((now - t_start) > TURN_90_BLIND_MS) {
                 uint8_t trk = Get_Normalized_Track();
@@ -205,15 +590,17 @@ static void Obstacle_Avoidance_Routine(void) {
     uint32_t last_tick = t_start;
     while ((HAL_GetTick() - t_start) < AVOID_RETURN_TIMEOUT_MS) {
         if (Check_Blue_Button_Pressed()) {
-            Emergency_Stop();
+            Finish_Test_Run();
             return;
         }
+        if (Run_Time_Expired()) return;
         uint32_t now = HAL_GetTick();
         if (now - last_tick >= 20) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            Motor_Update_Speed_PID(actual_dt);
+            telemetry_track_bits = Get_Normalized_Track();
+            Update_Motors_And_Log(actual_dt);
             if (Get_Normalized_Track() != 0x00) {
                 break;
             }
@@ -242,6 +629,13 @@ int main(void)
   HAL_Init();
   SystemClock_Config();
 
+#if ENABLE_HC05_AT_BRIDGE
+  MX_USART2_UART_Init();
+  MX_UART5_Init();
+  HC05_AT_Bridge();
+  while (1) { }
+#endif
+
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_TIM1_Init();
@@ -267,38 +661,53 @@ int main(void)
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL); // RR
 
   // 3. 初始化內環四輪轉速 PID
-  Motor_PID_Init(4.0f, 6.5f, 0.0f);
+  Motor_PID_Init(4.0f, 6.5f, 0.02f);
+  if (Load_Flash_Log()) {
+      run_log_ready = 1U;
+  }
 
   // 4. 初始化外環循跡 PID (輸出上限 > BASE_RPM，允許急彎內側輪反轉)
-  PID_Init(&line_pid, 48.0f, 0.0f, 5.5f, 20.0f, 120.0f);
+  PID_Init(&line_pid, 40.0f, 0.5f, 1.0f, 20.0f, 120.0f);
 
   uint32_t last_pid_tick = HAL_GetTick();
-  uint32_t last_log_tick = HAL_GetTick();
 #if ENABLE_ULTRASONIC_AVOID
   uint32_t last_sonar_tick = HAL_GetTick();
   uint8_t  obstacle_hits   = 0;
 #endif
 
-  printf("System Ready! BASE_RPM=%.0f, SONAR=%d\r\n", BASE_RPM, ENABLE_ULTRASONIC_AVOID);
+  printf("#EVENT,SYSTEM_READY\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-      // 0. 檢查藍色按鈕 (PC13)：切換急停 / 恢復
+      // 0. MATLAB 停車後送 DUMP；B1 開始 10 秒測試，運行中再按可提早急停。
+      Poll_UART_Command();
+      if (car_running && Run_Time_Expired()) continue;
+
       if (Check_Blue_Button_Pressed()) {
           if (car_running) {
-              Emergency_Stop();
-          } else {
-              car_running   = 1;
-              last_pid_tick = HAL_GetTick();
-              last_log_tick = last_pid_tick;
+              Finish_Test_Run();
+          } else if (!run_log_ready) {
+              if (Erase_Flash_Log_Sector() != HAL_OK) {
+                  printf("#FLASH_ERROR,ERASE\r\n");
+                  continue;
+              }
+              run_log_count = 0U;
+              car_running = 1U;
+              run_started_tick = HAL_GetTick();
+              run_last_sample_tick = run_started_tick;
+              last_pid_tick = run_started_tick;
+              telemetry_track_bits = 0U;
+              telemetry_line_error = 0.0f;
+              telemetry_turn_rpm = 0.0f;
+              PID_Reset(&line_pid);
+              Motor_PID_Reset();
 #if ENABLE_ULTRASONIC_AVOID
-              last_sonar_tick = last_pid_tick;
+              last_sonar_tick = run_started_tick;
               obstacle_hits   = 0;
 #endif
-              printf(">>> CAR RESUMED!\r\n");
           }
       }
 
@@ -330,7 +739,6 @@ int main(void)
 
           if (obstacle_hits >= 2) {
               obstacle_hits = 0;
-              printf("OBSTACLE (%.1fcm)! Avoiding...\r\n", last_dist_cm);
               Obstacle_Avoidance_Routine();
               last_pid_tick   = HAL_GetTick();
               last_sonar_tick = last_pid_tick;
@@ -348,23 +756,28 @@ int main(void)
 
           // 讀取並標準化 5 路循跡 (黑=1, 白=0)
           uint8_t trk = Get_Normalized_Track();
+          telemetry_track_bits = trk;
 
           // A. 攔截左 90 度直角：11100 (0x1C) 或 11110 (0x1E)
           if (trk == 0x1C || trk == 0x1E) {
-              printf("90-DEG LEFT DETECTED!\r\n");
+              telemetry_line_error = last_line_error;
+              telemetry_turn_rpm = 0.0f;
               Turn_90_Degree(-1);
               last_pid_tick = HAL_GetTick();
               continue;
           }
           // B. 攔截右 90 度直角：00111 (0x07) 或 01111 (0x0F)
           else if (trk == 0x07 || trk == 0x0F) {
-              printf("90-DEG RIGHT DETECTED!\r\n");
+              telemetry_line_error = last_line_error;
+              telemetry_turn_rpm = 0.0f;
               Turn_90_Degree(1);
               last_pid_tick = HAL_GetTick();
               continue;
           }
           // C. 衝出黑線 (全白 00000)：依衝出前最後誤差方向原地找回黑線
           else if (trk == 0x00) {
+              telemetry_line_error = last_line_error;
+              telemetry_turn_rpm = 0.0f;
               if (last_line_error < 0.0f) {
                   Car_Set_Target_RPM(-RECOVER_RPM, -RECOVER_RPM, RECOVER_RPM, RECOVER_RPM);
               } else if (last_line_error > 0.0f) {
@@ -373,28 +786,21 @@ int main(void)
                   float slow = BASE_RPM * 0.6f;
                   Car_Set_Target_RPM(slow, slow, slow, slow);
               }
-              Motor_Update_Speed_PID(actual_dt);
+              Update_Motors_And_Log(actual_dt);
               continue;
           }
 
           // D. 一般直線與緩彎：串級 PID 控制
           float error = Get_Line_Error(trk, &last_line_error);
           float turn_rpm = PID_Compute(&line_pid, error, actual_dt);
+          telemetry_line_error = error;
+          telemetry_turn_rpm = turn_rpm;
 
           float left_target  = BASE_RPM + turn_rpm;
           float right_target = BASE_RPM - turn_rpm;
 
           Car_Set_Target_RPM(left_target, left_target, right_target, right_target);
-          Motor_Update_Speed_PID(actual_dt);
-
-          // 3. 每 100ms 印出一次狀態 Log (包含超音波距離)
-          if (now - last_log_tick >= 100) {
-              last_log_tick = now;
-              printf("Dist:%5.1fcm | Trk:%d%d%d%d%d (Err:%+4.1f) | Tgt L/R:%3.0f/%3.0f\r\n",
-                     last_dist_cm,
-                     (trk >> 4) & 1, (trk >> 3) & 1, (trk >> 2) & 1, (trk >> 1) & 1, trk & 1,
-                     error, left_target, right_target);
-          }
+          Update_Motors_And_Log(actual_dt);
       }
   }
   /* USER CODE END WHILE */
@@ -599,7 +1005,11 @@ static void MX_TIM5_Init(void)
 static void MX_USART2_UART_Init(void)
 {
   huart2.Instance = USART2;
+#if ENABLE_HC05_AT_BRIDGE
+  huart2.Init.BaudRate = 38400;
+#else
   huart2.Init.BaudRate = 115200;
+#endif
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;
@@ -611,6 +1021,24 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
 }
+
+#if ENABLE_HC05_AT_BRIDGE
+static void MX_UART5_Init(void)
+{
+  huart5.Instance = UART5;
+  huart5.Init.BaudRate = 38400;
+  huart5.Init.WordLength = UART_WORDLENGTH_8B;
+  huart5.Init.StopBits = UART_STOPBITS_1;
+  huart5.Init.Parity = UART_PARITY_NONE;
+  huart5.Init.Mode = UART_MODE_TX_RX;
+  huart5.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart5.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart5) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+#endif
 
 /**
   * @brief GPIO Initialization Function
@@ -638,10 +1066,16 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /* 超音波 Echo (PC11) 與 藍色按鈕 B1 (PC13) */
-  GPIO_InitStruct.Pin = GPIO_PIN_11 | GPIO_PIN_13;
+  /* 超音波 Echo (PC11) */
+  GPIO_InitStruct.Pin = GPIO_PIN_11;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /* 板載 B1 (PC13) 為高電位有效；用下拉固定未按下時為低電位。 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* 馬達方向 (PB8, PB9) */

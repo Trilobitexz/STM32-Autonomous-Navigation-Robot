@@ -39,6 +39,7 @@ void Motor_Update_Speed_PID(float dt);
 // 里程讀取與歸零 (用於避障精準移動圈數)
 void Motor_Reset_Odom(void);
 int32_t Motor_Get_Avg_Abs_Pulses(void);
+float Motor_Get_Target_RPM(uint8_t motor_id);
 float Motor_Get_Wheel_RPM(uint8_t motor_id);
 
 #endif /* MOTOR_H */
