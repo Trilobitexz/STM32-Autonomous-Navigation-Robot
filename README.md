@@ -39,23 +39,43 @@
 
 | 功能模組 | STM32 周邊 / 腳位 | 說明 |
 | :--- | :--- | :--- |
-| **左前輪 FL 馬達** | 方向：`IN1=PC0`, `IN2=PC1`；PWM/EN：`PA11` (`TIM1_CH4`) | 韌體馬達 ID 1 |
-| **左後輪 RL 馬達** | 方向：`IN7=PB9`, `IN8=PB8`；PWM/EN：`PA8` (`TIM1_CH1`) | 韌體馬達 ID 2 |
-| **右前輪 FR 馬達** | 方向：`IN3=PC2`, `IN4=PC3`；PWM/EN：`PA10` (`TIM1_CH3`) | 韌體馬達 ID 3 |
-| **右後輪 RR 馬達** | 方向：`IN5=PC9`, `IN6=PC8`；PWM/EN：`PA9` (`TIM1_CH2`) | 韌體馬達 ID 4 |
-| **左前輪編碼器 (FL Encoder)** | `TIM2` (`PA15`, `PB3`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_FL = -1`) |
-| **左後輪編碼器 (RL Encoder)** | `TIM4` (`PB6`, `PB7`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_RL = -1`) |
-| **右前輪編碼器 (FR Encoder)** | `TIM5` (`PA0`, `PA1`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_FR = 1`) |
-| **右後輪編碼器 (RR Encoder)** | `TIM3` (`PA6`, `PA7`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_RR = 1`) |
-| **5 路循跡感測器 (TCRT5000)** | `PB13`, `PB14`, `PB15`, `PB1`, `PB2` | GPIO Input，依序對應 L2 / L1 / M / R1 / R2 |
+| **左前輪 FL 馬達** | 方向：`IN1=PC0`, `IN2=PC1`；PWM/EN：`PA11` (`TIM1_CH4`) | 韌體馬達 ID 1；L298N #1 前輪板，`OUT1`/`OUT2` 接馬達 |
+| **右前輪 FR 馬達** | 方向：`IN3=PC2`, `IN4=PC3`；PWM/EN：`PA10` (`TIM1_CH3`) | 韌體馬達 ID 3；L298N #1 前輪板，`OUT3`/`OUT4` 接馬達 |
+| **左後輪 RL 馬達** | 方向：`IN7=PB9`, `IN8=PB8`；PWM/EN：`PA8` (`TIM1_CH1`) | 韌體馬達 ID 2；L298N #2 後輪板，`OUT1`/`OUT2` 接馬達 |
+| **右後輪 RR 馬達** | 方向：`IN5=PC9`, `IN6=PC8`；PWM/EN：`PA9` (`TIM1_CH2`) | 韌體馬達 ID 4；L298N #2 後輪板，`OUT3`/`OUT4` 接馬達 |
+| **左前輪編碼器 (FL Encoder)** | `TIM2_CH1/CH2` (`PA15`, `PB3`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_FL = -1`） |
+| **左後輪編碼器 (RL Encoder)** | `TIM4_CH1/CH2` (`PB6`, `PB7`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_RL = -1`） |
+| **右前輪編碼器 (FR Encoder)** | `TIM5_CH1/CH2` (`PA0`, `PA1`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_FR = 1`） |
+| **右後輪編碼器 (RR Encoder)** | `TIM3_CH1/CH2` (`PA6`, `PA7`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_RR = 1`） |
+| **5 路循跡感測器 (TCRT5000)** | `PB13`, `PB14`, `PB15`, `PB1`, `PB2` | GPIO Input，依序對應 `L2 / L1 / M / R1 / R2` |
 | **超音波感測器 (HC-SR04)** | `PC10` (Trig) / `PC11` (Echo) | 搭配 DWT 微秒計時器量測回波寬度（含 25ms 超時保護） |
 | **測試開始 / 急停按鈕 (B1)** | `PC13` | Nucleo-F446RE 板載按鈕為高電位觸發；放開後按下開始 10 秒測試，運行中按下可提早停車 |
 | **USART2 除錯／遙測** | `PA2` TX、`PA3` RX，115200 bps | Nucleo 的 ST-Link USB 虛擬序列埠供 MATLAB 下載已完成的 Flash 測試記錄 |
 | **藍牙模組 (ZS-040)** | 暫不連接 | USB 遙測測試時，請拔除 ZS-040 的 `RXD`/`TXD`，避免與 ST-Link USB VCP 共用 USART2 訊號 |
 
-表中的 `IN1`~`IN8` 是韌體使用的邏輯輸入名稱。專案沒有記錄兩片 L298N 的板卡編號、各馬達接到哪一組 `OUT` 端子，或電源與地線的完整接法；這些實體端子配置需依實際底盤接線確認。供電目前僅記載雙節 18650 串聯（7.4V~8.4V）。
+表中的 `IN1`~`IN8` 是韌體使用的邏輯輸入名稱；後輪板的韌體名稱依輪子編號對應實際 L298N 端子，例如 RL 的 `IN7/IN8` 接後輪板的 `IN1/IN2`，RR 的 `IN5/IN6` 接後輪板的 `IN3/IN4`。
 
 早期版本曾將 `PA4`~`PA7`、`PB1`、`PB2`、`PB13`、`PB14` 用於馬達控制；這些不是目前韌體的馬達方向輸出。現行配置中，`PA6`/`PA7` 是右後輪編碼器，`PA8`~`PA11` 是馬達 PWM，`PB1`、`PB2`、`PB13`、`PB14`、`PB15` 是循跡感測器輸入。USART2 的韌體鮑率為 115200 bps；USB MATLAB 測試時，電腦使用 Nucleo 的 ST-Link Virtual COM Port。
+
+### L298N 實體配置與供電架構
+
+兩片 L298N 依底盤前後分工。要使用 STM32 PWM 調速，兩片板上的 `ENA`、`ENB` 跳線帽都要移除，再將對應的 STM32 PWM 腳接到 `ENA`/`ENB`：
+
+| 板卡 | 車輪 | L298N 控制端子 | STM32 腳位 | 馬達輸出端子 |
+| :--- | :--- | :--- | :--- | :--- |
+| L298N #1（前輪板） | 左前 FL | `ENA` / `IN1` / `IN2` | `PA11` / `PC0` / `PC1` | `OUT1` / `OUT2` |
+| L298N #1（前輪板） | 右前 FR | `ENB` / `IN3` / `IN4` | `PA10` / `PC2` / `PC3` | `OUT3` / `OUT4` |
+| L298N #2（後輪板） | 左後 RL | `ENA` / `IN1` / `IN2`（韌體邏輯名 `IN7`/`IN8`） | `PA8` / `PB9` / `PB8` | `OUT1` / `OUT2` |
+| L298N #2（後輪板） | 右後 RR | `ENB` / `IN3` / `IN4`（韌體邏輯名 `IN5`/`IN6`） | `PA9` / `PC9` / `PC8` | `OUT3` / `OUT4` |
+
+供電與接地依下列方式配置：
+
+* **馬達電源**：2S 18650 電池組（標稱 7.4 V，充飽約 8.4 V）並聯供應兩片 L298N 的馬達電源端子（板上通常標示 `+12V`/`GND`）。確認電池極性後再上電。
+* **Nucleo 與邏輯電源**：Nucleo 使用一個穩壓 5 V 來源，可選其中一片 L298N 的 5 V 穩壓輸出，或獨立降壓模組的 5 V 輸出；不要把兩片 L298N 的 5 V 輸出直接並聯。接入 Nucleo 前，依 Nucleo-F446RE 的供電方式與板上跳線說明選擇正確的 5 V 輸入點。
+* **感測器電源**：TCRT5000 與 HC-SR04 使用主板引出的 5 V；四組霍爾編碼器使用主板引出的 3.3 V。確認各模組訊號輸出電壓符合 STM32 GPIO 的輸入規格。
+* **共地**：電池負極、兩片 L298N 的 `GND`、Nucleo `GND`、感測器 `GND` 全部相連，讓 PWM、方向與感測訊號有共同電位參考。
+
+若使用 Nucleo USB 同時連接電腦進行 MATLAB 遙測，依開發板供電說明避免 USB 5 V 與外部 5 V 電源互相回灌；馬達電源與邏輯供電仍須共地。
 
 ### 沒有 USB-TTL 時設定 HC-05
 
