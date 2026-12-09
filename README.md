@@ -1,6 +1,6 @@
 # STM32-Autonomous-Navigation-Robot
 
-基於 **STM32F446RE** 微控制器與 **麥克納姆輪 (Mecanum Wheels)** 設計的全向移動自主導航自走車專題。系統整合 **雙環串級 PID 控制（外環循跡 PD + 內環四輪速度 PID）**、**編碼器里程閉迴圈避障**、**10 秒 Flash 遙測記錄與 USB 下載**，具備黑線追蹤與全向閃避能力。
+基於 **STM32F446RE** 微控制器與 **麥克納姆輪 (Mecanum Wheels)** 設計的全向移動自主導航自走車專題。系統整合 **雙環串級 PID 控制（外環循跡 PD + 內環四輪速度 PID）**、**超音波觸發的定時繞行避障**、**10 秒 Flash 遙測記錄與 USB 下載**，具備黑線追蹤與全向閃避能力。
 
 ---
 
@@ -10,9 +10,9 @@
   * **外環（循跡位置 PD）**：將 5 路紅外線狀態轉換為連續偏移誤差（$-2.5 \sim +2.5$），支援脫線方向記憶搜尋，輸出左右輪目標差速（RPM）。
   * **內環（四輪轉速 PID）**：四顆輪子各自獨立閉迴圈控制，搭配積分抗飽和；微分作用於濾波後的實際 RPM，降低目標變化時的微分突波。
   * **動態時間基準補償 (`actual_dt`)**：於超音波測距後重新擷取 `HAL_GetTick()` 計算真實時間差，消除阻塞測距造成的轉速鋸齒雜訊。
-* **麥克納姆輪編碼器精準避障**：
+* **超音波觸發的麥克納姆輪繞行避障**：
   * 使用 STM32F4 內建 **DWT 硬體微秒計數器** 驅動 HC-SR04（不佔用任何 Timer），採「連續 2 次低於門檻」防誤觸機制。
-  * 觸發後依編碼器累積脈衝執行精準圈數繞行（左橫移 $\rightarrow$ 前進 $\rightarrow$ 右橫移尋線），並內建 4 秒防卡死超時保護。
+  * 觸發後依設定時間執行左橫移、前進，再右橫移尋線；尋線階段有 4 秒超時保護。繞行時四輪速度仍由編碼器回授控制。
 * **板載按鈕測試控制**：
   * Nucleo 藍色按鈕 **B1 (`PC13`)**（約 30ms 穩定判斷）開始 10 秒循跡測試；測試中再次按下會立即停車並保留已記錄資料。
 * **10 秒 PID 測試與 MATLAB 繪圖 (USART2)**：
@@ -39,23 +39,151 @@
 
 | 功能模組 | STM32 周邊 / 腳位 | 說明 |
 | :--- | :--- | :--- |
-| **左前輪 FL 馬達** | 方向：`IN1=PC0`, `IN2=PC1`；PWM/EN：`PA11` (`TIM1_CH4`) | 韌體馬達 ID 1 |
-| **左後輪 RL 馬達** | 方向：`IN7=PB9`, `IN8=PB8`；PWM/EN：`PA8` (`TIM1_CH1`) | 韌體馬達 ID 2 |
-| **右前輪 FR 馬達** | 方向：`IN3=PC2`, `IN4=PC3`；PWM/EN：`PA10` (`TIM1_CH3`) | 韌體馬達 ID 3 |
-| **右後輪 RR 馬達** | 方向：`IN5=PC9`, `IN6=PC8`；PWM/EN：`PA9` (`TIM1_CH2`) | 韌體馬達 ID 4 |
-| **左前輪編碼器 (FL Encoder)** | `TIM2` (`PA15`, `PB3`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_FL = -1`) |
-| **左後輪編碼器 (RL Encoder)** | `TIM4` (`PB6`, `PB7`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_RL = -1`) |
-| **右前輪編碼器 (FR Encoder)** | `TIM5` (`PA0`, `PA1`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_FR = 1`) |
-| **右後輪編碼器 (RR Encoder)** | `TIM3` (`PA6`, `PA7`) | 硬體 Encoder Mode (TI1 & TI2 四倍頻，`ENC_DIR_RR = 1`) |
-| **5 路循跡感測器 (TCRT5000)** | `PB13`, `PB14`, `PB15`, `PB1`, `PB2` | GPIO Input，依序對應 L2 / L1 / M / R1 / R2 |
+| **左前輪 FL 馬達** | 方向：`IN1=PC0`, `IN2=PC1`；PWM/EN：`PA11` (`TIM1_CH4`) | 韌體馬達 ID 1；L298N #1 前輪板，`OUT1`/`OUT2` 接馬達 |
+| **右前輪 FR 馬達** | 方向：`IN3=PC2`, `IN4=PC3`；PWM/EN：`PA10` (`TIM1_CH3`) | 韌體馬達 ID 3；L298N #1 前輪板，`OUT3`/`OUT4` 接馬達 |
+| **左後輪 RL 馬達** | 方向：`IN7=PB9`, `IN8=PB8`；PWM/EN：`PA8` (`TIM1_CH1`) | 韌體馬達 ID 2；L298N #2 後輪板，`OUT1`/`OUT2` 接馬達 |
+| **右後輪 RR 馬達** | 方向：`IN5=PC9`, `IN6=PC8`；PWM/EN：`PA9` (`TIM1_CH2`) | 韌體馬達 ID 4；L298N #2 後輪板，`OUT3`/`OUT4` 接馬達 |
+| **左前輪編碼器 (FL Encoder)** | `TIM2_CH1/CH2` (`PA15`, `PB3`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_FL = -1`） |
+| **左後輪編碼器 (RL Encoder)** | `TIM4_CH1/CH2` (`PB6`, `PB7`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_RL = -1`） |
+| **右前輪編碼器 (FR Encoder)** | `TIM5_CH1/CH2` (`PA0`, `PA1`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_FR = 1`） |
+| **右後輪編碼器 (RR Encoder)** | `TIM3_CH1/CH2` (`PA6`, `PA7`) | 硬體 Encoder Mode（TI1 & TI2 四倍頻，`ENC_DIR_RR = 1`） |
+| **5 路循跡感測器 (TCRT5000)** | `PB13`, `PB14`, `PB15`, `PB1`, `PB2` | GPIO Input，依序對應 `L2 / L1 / M / R1 / R2` |
 | **超音波感測器 (HC-SR04)** | `PC10` (Trig) / `PC11` (Echo) | 搭配 DWT 微秒計時器量測回波寬度（含 25ms 超時保護） |
 | **測試開始 / 急停按鈕 (B1)** | `PC13` | Nucleo-F446RE 板載按鈕為高電位觸發；放開後按下開始 10 秒測試，運行中按下可提早停車 |
 | **USART2 除錯／遙測** | `PA2` TX、`PA3` RX，115200 bps | Nucleo 的 ST-Link USB 虛擬序列埠供 MATLAB 下載已完成的 Flash 測試記錄 |
 | **藍牙模組 (ZS-040)** | 暫不連接 | USB 遙測測試時，請拔除 ZS-040 的 `RXD`/`TXD`，避免與 ST-Link USB VCP 共用 USART2 訊號 |
 
-表中的 `IN1`~`IN8` 是韌體使用的邏輯輸入名稱。專案沒有記錄兩片 L298N 的板卡編號、各馬達接到哪一組 `OUT` 端子，或電源與地線的完整接法；這些實體端子配置需依實際底盤接線確認。供電目前僅記載雙節 18650 串聯（7.4V~8.4V）。
+表中的 `IN1`~`IN8` 是韌體使用的邏輯輸入名稱；後輪板的韌體名稱依輪子編號對應實際 L298N 端子，例如 RL 的 `IN7/IN8` 接後輪板的 `IN1/IN2`，RR 的 `IN5/IN6` 接後輪板的 `IN3/IN4`。
 
-早期版本曾將 `PA4`~`PA7`、`PB1`、`PB2`、`PB13`、`PB14` 用於馬達控制；這些不是目前韌體的馬達方向輸出。現行配置中，`PA6`/`PA7` 是右後輪編碼器，`PA8`~`PA11` 是馬達 PWM，`PB1`、`PB2`、`PB13`、`PB14`、`PB15` 是循跡感測器輸入。USART2 的韌體鮑率為 115200 bps；USB MATLAB 測試時，電腦使用 Nucleo 的 ST-Link Virtual COM Port。
+USART2 的韌體鮑率為 115200 bps；USB MATLAB 測試時，電腦使用 Nucleo 的 ST-Link Virtual COM Port。
+
+### L298N 實體配置與供電架構
+
+兩片 L298N 依底盤前後分工。要使用 STM32 PWM 調速，兩片板上的 `ENA`、`ENB` 跳線帽都要移除，再將對應的 STM32 PWM 腳接到 `ENA`/`ENB`：
+
+| 板卡 | 車輪 | L298N 控制端子 | STM32 腳位 | 馬達輸出端子 |
+| :--- | :--- | :--- | :--- | :--- |
+| L298N #1（前輪板） | 左前 FL | `ENA` / `IN1` / `IN2` | `PA11` / `PC0` / `PC1` | `OUT1` / `OUT2` |
+| L298N #1（前輪板） | 右前 FR | `ENB` / `IN3` / `IN4` | `PA10` / `PC2` / `PC3` | `OUT3` / `OUT4` |
+| L298N #2（後輪板） | 左後 RL | `ENA` / `IN1` / `IN2`（韌體邏輯名 `IN7`/`IN8`） | `PA8` / `PB9` / `PB8` | `OUT1` / `OUT2` |
+| L298N #2（後輪板） | 右後 RR | `ENB` / `IN3` / `IN4`（韌體邏輯名 `IN5`/`IN6`） | `PA9` / `PC9` / `PC8` | `OUT3` / `OUT4` |
+
+供電與接地依下列方式配置：
+
+* **馬達電源**：2S 18650 電池組（標稱 7.4 V，充飽約 8.4 V）並聯供應兩片 L298N 的馬達電源端子（板上通常標示 `+12V`/`GND`）。確認電池極性後再上電。
+* **Nucleo 與邏輯電源**：Nucleo 使用一個穩壓 5 V 來源，可選其中一片 L298N 的 5 V 穩壓輸出，或獨立降壓模組的 5 V 輸出；不要把兩片 L298N 的 5 V 輸出直接並聯。接入 Nucleo 前，依 Nucleo-F446RE 的供電方式與板上跳線說明選擇正確的 5 V 輸入點。
+* **感測器電源**：TCRT5000 與 HC-SR04 使用主板引出的 5 V；四組霍爾編碼器使用主板引出的 3.3 V。確認各模組訊號輸出電壓符合 STM32 GPIO 的輸入規格。
+* **共地**：電池負極、兩片 L298N 的 `GND`、Nucleo `GND`、感測器 `GND` 全部相連，讓 PWM、方向與感測訊號有共同電位參考。
+
+若使用 Nucleo USB 同時連接電腦進行 MATLAB 遙測，依開發板供電說明避免 USB 5 V 與外部 5 V 電源互相回灌；馬達電源與邏輯供電仍須共地。
+
+### 系統資料路徑與元件互動
+
+下圖整理車輛運行時的感測、控制與馬達回授。主要控制迴圈約每 20 ms 更新循跡與輪速 PID；超音波約每 80 ms 檢查一次距離。
+
+```mermaid
+flowchart LR
+    subgraph Input[感測與操作輸入]
+        B1[ B1 按鈕<br/>PC13 GPIO ]
+        Track[ TCRT5000 五路循跡<br/>PB13 PB14 PB15 PB1 PB2 ]
+        Sonar[ HC-SR04<br/>Trig PC10 / Echo PC11 ]
+        Enc[ 四輪霍爾編碼器<br/>A/B 正交脈波 ]
+    end
+
+    subgraph MCU[STM32F446RE 韌體]
+        Main[ main.c<br/>測試狀態與運行決策 ]
+        Sensor[ sensor.c<br/>循跡位元與線位置誤差 ]
+        Distance[ DWT 計時<br/>Echo 脈寬轉距離 ]
+        LinePID[ 循跡外環 PID<br/>約 20 ms ]
+        Maneuver[ 90°轉彎 / 脫線恢復<br/>避障定時動作 ]
+        Targets[ 四輪目標 RPM<br/>FL RL FR RR ]
+        RPM[ 硬體 Encoder Timer<br/>計數差換算 RPM / 里程 ]
+        WheelPID[ motor.c<br/>四輪速度內環 PID ]
+        Log[ 每 100 ms 擷取遙測<br/>RAM → 停車後寫 Flash ]
+    end
+
+    subgraph Drive[馬達驅動與車體]
+        Signals[ TIM1 PWM + GPIO 方向<br/>PA8–PA11 / IN1–IN8 ]
+        Drivers[ 兩片 L298N<br/>前輪板 / 後輪板 ]
+        Wheels[ 四顆麥克納姆輪馬達 ]
+    end
+
+    B1 -->|按鈕數位電位| Main
+    Track -->|五路 GPIO 數位訊號| Sensor
+    Sensor -->|循跡狀態 / 誤差| Main
+    Main -->|一般循跡| LinePID
+    LinePID -->|左右差速 RPM| Targets
+    Main -->|直角、脫線或避障分支| Maneuver
+    Maneuver -->|動作目標 RPM| Targets
+    Main -->|PC10 觸發脈波| Sonar
+    Sonar -->|PC11 Echo 脈寬| Distance
+    Distance -->|距離門檻判斷| Main
+    Targets --> WheelPID
+    Enc -->|TIM2/TIM4/TIM5/TIM3 正交計數| RPM
+    RPM -->|實際 RPM 回授| WheelPID
+    WheelPID -->|速度修正量| Signals
+    Signals -->|PWM 調速 + GPIO 正反轉| Drivers
+    Drivers -->|馬達電流輸出| Wheels
+    Wheels -.->|車體移動改變感測值| Track
+    Wheels -.->|輪軸轉動產生 A/B 脈波| Enc
+    Main -.->|循跡、距離、目標 RPM| Log
+    RPM -.->|四輪實際 RPM| Log
+```
+
+遙測下載與供電路徑如下。遙測在 UART 上以文字行傳送；逗號分隔是傳輸格式，不會另存成 CSV 檔。
+
+```mermaid
+flowchart LR
+    subgraph Telemetry[測試記錄與下載]
+        Samples[運行取樣<br/>循跡 / 距離 / 四輪 RPM]
+        Flash[STM32 內部 Flash<br/>Sector 7]
+        UART[USART2 PA2 TX / PA3 RX<br/>115200 bps, 8-N-1]
+        Parser[main.c UART 命令處理<br/>DUMP / ACK]
+        VCP[Nucleo ST-Link<br/>USB Virtual COM Port]
+        MATLAB[MATLAB live_pid_plot<br/>ASCII 行解析 → pidTelemetry]
+    end
+    Samples -->|停車時保存| Flash
+    MATLAB -->|DUMP / ACK 指令| VCP
+    VCP -->|USB VCP 傳送指令至 USART2| UART
+    UART -->|收到命令| Parser
+    Parser -->|DUMP 時讀取記錄| Flash
+    Flash -->|DUMP_BEGIN、資料列、DUMP_END| UART
+    Parser -->|收到 ACK 後清除記錄| Flash
+    UART -->|USART2 回傳遙測文字| VCP
+    VCP -->|序列資料| MATLAB
+
+    subgraph Power[供電與共同參考]
+        Battery[2S 18650<br/>7.4–8.4 V]
+        L298NPower[L298N #1 與 #2<br/>馬達電源端]
+        Reg5V[單一穩壓 5 V 來源<br/>擇一使用 L298N 板載穩壓或降壓模組]
+        Nucleo[Nucleo-F446RE]
+        Sensor5V[TCRT5000 / HC-SR04<br/>5 V]
+        Encoder3V3[霍爾編碼器<br/>3.3 V]
+        GND[共同 GND]
+    end
+    Battery -->|馬達電源| L298NPower
+    Battery -->|降壓模組輸入（選用）| Reg5V
+    L298NPower -.->|若取板載 5 V，只接其中一片| Reg5V
+    Reg5V --> Nucleo
+    Nucleo --> Sensor5V
+    Nucleo --> Encoder3V3
+    Battery --- GND
+    L298NPower --- GND
+    Reg5V --- GND
+    Nucleo --- GND
+    Sensor5V --- GND
+    Encoder3V3 --- GND
+```
+
+| 連線 | 傳輸方式 | 說明 |
+| :--- | :--- | :--- |
+| TCRT5000 → STM32 | GPIO 數位輸入 | 五路黑／白狀態組成循跡位元，供誤差計算使用 |
+| HC-SR04 ↔ STM32 | Trig 脈波 / Echo 脈寬 | `PC10` 輸出觸發，`PC11` 回傳 Echo；DWT 量測脈寬換算距離 |
+| 霍爾編碼器 → STM32 | A/B 正交脈波 | TIM2、TIM4、TIM5、TIM3 硬體 Encoder Mode 計數，換算四輪 RPM |
+| STM32 → L298N | PWM + GPIO | TIM1 PWM 控制速度，GPIO 方向腳控制正反轉 |
+| STM32 ↔ MATLAB | USART2 UART → ST-Link USB VCP | `115200, 8-N-1`；MATLAB 送 `DUMP`/`ACK`，韌體回傳文字格式遙測列 |
+
+圖中的里程是編碼器累積計數能力；目前避障橫移與前進階段依設定時間執行，回程以循跡感測器重新找到黑線，編碼器主要用於四輪速度回授。
 
 ### 沒有 USB-TTL 時設定 HC-05
 
@@ -131,7 +259,7 @@ STM32-Autonomous-Navigation-Robot/
 * [x] 完成四輪硬體 Timer Encoder Mode 測速與左右極性統一（`585 pulses/rev`）
 * [x] 實作雙環串級 PID（外環循跡 PD + 內環四輪速度 PID）
 * [x] 修復超音波阻塞造成的 `dt` 時間基準誤差，實現平滑轉速收斂
-* [x] 整合編碼器圈數精準避障程序與 4 秒防卡死保護
+* [x] 整合超音波觸發的定時繞行與 4 秒尋線超時保護
 * [x] 整合板載藍色按鈕 (`PC13`) 啟動 10 秒測試與運行中急停
 * [x] 加入 USART2 Flash 遙測下載與 MATLAB 離線 PID 繪圖
 * [x] 完成基本循跡與正常行駛
