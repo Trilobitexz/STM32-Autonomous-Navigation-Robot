@@ -13,6 +13,9 @@ extern TIM_HandleTypeDef htim5; // 右前輪 (FR) 編碼器
 
 // 實測馬達轉一圈的編碼器脈衝數
 #define ENCODER_PPR     585.0f
+#define WHEEL_RPM_FILTER_TAU_S  0.04f
+#define WHEEL_PID_INTEGRAL_LIMIT 100.0f
+#define WHEEL_PID_OUTPUT_LIMIT  1000.0f
 
 // 編碼器方向極性修正：若前進時某輪讀值為負，將該輪改為 -1
 #define ENC_DIR_FL  -1
@@ -31,6 +34,8 @@ void Car_Strafe_Right(uint16_t speed);
 
 // 編碼器與四輪轉速 PID 閉迴圈介面
 void Motor_PID_Init(float kp, float ki, float kd);
+void Motor_PID_Get_Gains(uint8_t motor_id, float *kp, float *ki, float *kd,
+                         float *integral_limit, float *output_limit);
 void Motor_PID_Reset(void);
 void Car_Set_Target_RPM(float fl_rpm, float rl_rpm, float fr_rpm, float rr_rpm);
 void Car_Set_Target_Diff_RPM(float left_rpm, float right_rpm);

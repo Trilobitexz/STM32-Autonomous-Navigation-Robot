@@ -17,7 +17,7 @@
   * Nucleo 藍色按鈕 **B1 (`PC13`)**（約 30ms 穩定判斷）開始 10 秒循跡測試；測試中再次按下會立即停車並保留已記錄資料。
 * **10 秒 PID 測試與 MATLAB 繪圖 (USART2)**：
   * 上電後先保持停止，確認 B1 已放開後才啟用按鈕；按下 B1 開始循跡測試，10 秒後自動停車。運行中再按 B1 可提早停止。
-  * 韌體每 100ms 將循跡與四輪目標／實際 RPM 暫存於 RAM，停車後寫入 STM32 內部 Flash Sector 7。之後 MATLAB 透過 USB VCP 傳送 `DUMP` 下載資料、畫圖，並以 `ACK` 確認完成；資料保留在 MATLAB 工作區變數 `pidTelemetry`，不建立 CSV 檔。
+  * 韌體以 100ms 為名目週期記錄循跡與四輪目標／實際 RPM，並在每次測試開始時保存當次 PID 參數與控制條件；實際取樣時間記在每筆資料的 `t_ms`。停車後資料寫入 STM32 內部 Flash Sector 7。MATLAB 下載資料後輸出兩張 300 DPI PNG，並將逐筆遙測、當次參數和每輪誤差追加到同一份 `pid_history.csv`。PNG 與 CSV 都確認成功後才送 `ACK` 清除 Flash。
   * Flash 記錄可在斷電後保留；下一次測試前須先成功下載並確認。USART2 設為 115200 bps，測試時不要連接 ZS-040 的 RXD/TXD。
 
 ---
@@ -130,7 +130,7 @@ flowchart LR
     RPM -.->|四輪實際 RPM| Log
 ```
 
-遙測下載與供電路徑如下。遙測在 UART 上以文字行傳送；逗號分隔是傳輸格式，不會另存成 CSV 檔。
+遙測下載與供電路徑如下。UART 以文字列傳送遙測與測試設定；MATLAB 將每次測試追加至 `pid_history.csv`，並在圖表及 CSV 寫入成功後回覆 `ACK`。
 
 ```mermaid
 flowchart LR
@@ -140,7 +140,8 @@ flowchart LR
         UART[USART2 PA2 TX / PA3 RX<br/>115200 bps, 8-N-1]
         Parser[main.c UART 命令處理<br/>DUMP / ACK]
         VCP[Nucleo ST-Link<br/>USB Virtual COM Port]
-        MATLAB[MATLAB live_pid_plot<br/>ASCII 行解析 → pidTelemetry]
+        MATLAB[MATLAB live_pid_plot<br/>遙測 / PID 設定 → pidTelemetry / PNG / CSV]
+        Archive[pid_history.csv<br/>逐筆樣本與每次測試參數]
     end
     Samples -->|停車時保存| Flash
     MATLAB -->|DUMP / ACK 指令| VCP
@@ -151,6 +152,8 @@ flowchart LR
     Parser -->|收到 ACK 後清除記錄| Flash
     UART -->|USART2 回傳遙測文字| VCP
     VCP -->|序列資料| MATLAB
+    MATLAB -->|PNG 與 CSV 匯出成功後| Parser
+    MATLAB -->|追加本次取樣與摘要欄位| Archive
 
     subgraph Power[供電與共同參考]
         Battery[2S 18650<br/>7.4–8.4 V]
@@ -185,26 +188,6 @@ flowchart LR
 
 圖中的里程是編碼器累積計數能力；目前避障橫移與前進階段依設定時間執行，回程以循跡感測器重新找到黑線，編碼器主要用於四輪速度回授。
 
-### L298N 實體配置與供電架構
-
-兩片 L298N 依底盤前後分工。要使用 STM32 PWM 調速，兩片板上的 `ENA`、`ENB` 跳線帽都要移除，再將對應的 STM32 PWM 腳接到 `ENA`/`ENB`：
-
-| 板卡 | 車輪 | L298N 控制端子 | STM32 腳位 | 馬達輸出端子 |
-| :--- | :--- | :--- | :--- | :--- |
-| L298N #1（前輪板） | 左前 FL | `ENA` / `IN1` / `IN2` | `PA11` / `PC0` / `PC1` | `OUT1` / `OUT2` |
-| L298N #1（前輪板） | 右前 FR | `ENB` / `IN3` / `IN4` | `PA10` / `PC2` / `PC3` | `OUT3` / `OUT4` |
-| L298N #2（後輪板） | 左後 RL | `ENA` / `IN1` / `IN2`（韌體邏輯名 `IN7`/`IN8`） | `PA8` / `PB9` / `PB8` | `OUT1` / `OUT2` |
-| L298N #2（後輪板） | 右後 RR | `ENB` / `IN3` / `IN4`（韌體邏輯名 `IN5`/`IN6`） | `PA9` / `PC9` / `PC8` | `OUT3` / `OUT4` |
-
-供電與接地依下列方式配置：
-
-* **馬達電源**：2S 18650 電池組（標稱 7.4 V，充飽約 8.4 V）並聯供應兩片 L298N 的馬達電源端子（板上通常標示 `+12V`/`GND`）。確認電池極性後再上電。
-* **Nucleo 與邏輯電源**：Nucleo 使用一個穩壓 5 V 來源，可選其中一片 L298N 的 5 V 穩壓輸出，或獨立降壓模組的 5 V 輸出；不要把兩片 L298N 的 5 V 輸出直接並聯。接入 Nucleo 前，依 Nucleo-F446RE 的供電方式與板上跳線說明選擇正確的 5 V 輸入點。
-* **感測器電源**：TCRT5000 與 HC-SR04 使用主板引出的 5 V；四組霍爾編碼器使用主板引出的 3.3 V。確認各模組訊號輸出電壓符合 STM32 GPIO 的輸入規格。
-* **共地**：電池負極、兩片 L298N 的 `GND`、Nucleo `GND`、感測器 `GND` 全部相連，讓 PWM、方向與感測訊號有共同電位參考。
-
-若使用 Nucleo USB 同時連接電腦進行 MATLAB 遙測，依開發板供電說明避免 USB 5 V 與外部 5 V 電源互相回灌；馬達電源與邏輯供電仍須共地。
-
 ### 沒有 USB-TTL 時設定 HC-05
 
 若 ZS-040 上的藍牙模組標示為 **HC-05**，可暫用 Nucleo 的 USB 虛擬序列埠做 AT 指令橋接：
@@ -234,7 +217,7 @@ STM32-Autonomous-Navigation-Robot/
 │       ├── motor.c         # L298N 驅動、四輪編碼器測速、速度 PID 控制實作
 │       └── sensor.c        # DWT 微秒延遲、5 路誤差加權演算法、HC-SR04 測距與 PID 核心
 ├── matlab/
-│   └── live_pid_plot.m     # 從 USB VCP 下載記錄到 MATLAB 工作區並繪圖
+│   └── live_pid_plot.m     # 下載記錄、繪圖並自動輸出 PNG
 └── STM32-Autonomous-Navigation-Robot.ioc  # STM32CubeMX 硬體周邊配置檔
 ```
 
@@ -245,9 +228,24 @@ STM32-Autonomous-Navigation-Robot/
 | 控制迴圈 / 模組 | 現行參數設定 | 備註 |
 | :--- | :--- | :--- |
 | **直行基準轉速 (`BASE_RPM`)** | `150.0 RPM` | 避障轉速 `AVOID_RPM = 75.0 RPM`；一般循跡目標為 `BASE_RPM ± turn_rpm`，目前未另設輪速目標上限；依 `turn_rpm` 的 ±120 RPM 限幅，理論目標範圍為 30–270 RPM |
-| **外環循跡 PID (`line_pid`)** | `Kp = 40.0`, `Ki = 0.5`, `Kd = 1.0` | 輸出限幅 `±120 RPM`；需用新一輪記錄確認直線修正幅度 |
-| **內環轉速 PID (`wheel_pid[4]`)** | 基準 `Kp = 4.0`, `Ki = 6.5`, `Kd = 0.02`；目前各輪倍率：`Kp=2.0`, `Ki=1.0`, `Kd=0.5` | D 項以實際 RPM 微分，含積分抗飽和與約 40 ms 轉速低通濾波 |
+| **外環循跡 PID (`line_pid`)** | `Kp = 40.0`, `Ki = 0.5`, `Kd = 1.0` | 輸出限幅 `±120 RPM`；感測器位置誤差範圍通常為 `-2` 至 `+2`，完全脫線時使用 `±2.5` 搜尋值 |
+| **內環轉速 PID (`wheel_pid[4]`)** | 基準 `Kp = 4.0`, `Ki = 6.5`, `Kd = 0.02`；各輪倍率：`Kp=1.5`、`Kd=0.5`；FL/RL 的 `Ki=1.0`、FR/RR 的 `Ki=1.2` | 有效增益：四輪 `Kp=6.0`、`Kd=0.01`；FL/RL `Ki=6.5`、FR/RR `Ki=7.8`。D 項作用於量測 RPM，轉速低通時間常數 `40 ms` |
+| **記錄與量測條件** | PID 更新目標 `20 ms`；遙測名目取樣週期 `100 ms`；測試最長 `10 s`；編碼器 `585 pulses/rev` | 當次條件會和 PID 參數一起寫入 Flash 與 CSV；阻塞可能讓實際間隔變長，請以每筆 `t_ms` 計算 |
 | **避障觸發與繞行圈數** | 距離 `< 18.0 cm` (連續 2 次) | 左移 `1.2` 圈 $\rightarrow$ 前進 `1.8` 圈 $\rightarrow$ 右移尋線上限 `2.2` 圈 |
+
+### PID 調參記錄與誤差的物理意義
+
+每次執行 `live_pid_plot` 後，程式會將一筆測試的每個樣本追加至輸出資料夾內的 `pid_history.csv`。韌體以 100ms 為名目取樣週期；控制流程阻塞時，間隔可能變長，請用 `t_ms` 判讀實際時間。同一測試以 `run_id` 分組；重試下載同一筆 Flash 記錄時會用資料指紋識別，避免重複追加。MATLAB 工作區另提供原始表格 `pidTelemetry` 與單次測試摘要 `pidRunSummary`。
+
+CSV 包含：
+
+* **測試識別與條件**：`run_id`、匯出時間 `exported_at`、Flash 設定版本、測試開始時的 MCU 毫秒計數、基準 RPM、測試長度、控制週期、取樣週期、編碼器解析度與轉速濾波時間常數。
+* **控制器設定**：循跡 PID 的 Kp/Ki/Kd、積分與輸出限幅，以及 FL/RL/FR/RR 四輪各自的有效 Kp/Ki/Kd 和限幅。參數取自測試開始時的韌體實際設定，不需手動重抄。
+* **逐筆遙測**：取樣當下讀取的感測器位元與循跡誤差、轉向 RPM、距離，以及四輪目標 RPM、實際 RPM 和 `目標 - 實際` 的帶正負號誤差。全白時的循跡誤差是依最後循跡方向產生的找線估計值；距離 `999` 代表讀值無效或超過 160ms 未更新。每列也帶有本次測試的平均誤差、MAE、RMSE、最大絕對誤差等摘要，方便在 Excel 篩選比較。
+
+循跡誤差由樣本當下的五個感測器狀態計算，單位是感測器位置刻度，不是公分；有黑線時一般範圍約 `-2` 至 `+2`，全白時記錄依最後循跡方向估算的 `-2.5` 或 `+2.5` 找線值。循跡 Kp 的輸出單位可理解為 RPM／感測器刻度；Ki 與 Kd 分別再帶每秒與秒的時間因子。輪速誤差以 RPM 表示，輪速控制器輸出為 ±1000 的 PWM 命令刻度，因此輪速 Kp 代表 PWM 刻度／RPM。這些增益的數值依本專案的取樣週期與運算式定義，應和目前程式版本及實驗條件一起解讀。
+
+建議比較 Kp/Ki/Kd 時一次只改一類參數，並固定路線、電池狀態、載重和起點；避障或急彎資料會混入一般循跡樣本，研究純循跡響應時應在 Excel 依 `track_bits`、有效的 `dist_cm`（先排除 `999`）與誤差變化篩選相同運動區段。`exported_at` 是 MATLAB 匯出時間；板上沒有實時時鐘，`run_started_tick` 是 MCU 開機後的毫秒計數，不代表日期時間。
 
 ---
 
@@ -266,9 +264,9 @@ STM32-Autonomous-Navigation-Robot/
 1. 先 Build 並燒錄韌體。測試時拔除 ZS-040 的 `RXD`/`TXD`，避免共用 USART2。運行期間 Nucleo 必須持續有電；可先保持 USB 連接。
 2. 將車放在循跡路線起點並清出前方空間。確認 B1 已放開，再按一下板載藍色 B1；車會運行 10 秒後自動停車，運行中再按 B1 可提早停車。
 3. 車停下後，韌體會把記錄寫入 Flash；此時可拔除 USB，之後再接回電腦下載。確認 `matlab/live_pid_plot.m` 的 `portName`（預設 `COM3`），執行 `live_pid_plot`。
-4. MATLAB 會送出 `DUMP` 下載 STM32 內部 Flash 的記錄，產生循跡誤差圖、四輪目標／實際轉速圖及 MAE/RMSE 摘要。資料放在 MATLAB 工作區的 `pidTelemetry` 變數，不會寫入 CSV 檔。
+4. MATLAB 會先建立並測試輸出資料夾是否可寫，再送出 `DUMP`。完整下載後，它產生循跡誤差圖、四輪目標／實際轉速圖和 MAE/RMSE 摘要，並以 300 DPI 輸出兩張帶時間戳記的 PNG 到 `C:\我的\大學\大三上\自主專題\PID測試資料`，同時追加一筆逐樣本記錄到 `pid_history.csv`。只有兩張 PNG 通過檔案檢查且 CSV 寫入確認後，MATLAB 才送 `ACK`。
 
-每次記錄約 100 筆、間隔 100ms。若要在 USB 拔除期間運行，Nucleo 仍需由另一個合規電源供電；單獨拔掉唯一的 USB 電源，車不會運作。STM32F446RE 的最後一個 128 KB Flash Sector 專供遙測記錄使用，linker 已將程式可用區限制在前 384 KB。MATLAB 收到完整記錄並回傳 `ACK` 後，STM32 才清除記錄並允許下一次 B1 測試。
+每次記錄約 100 筆，名目取樣週期為 100ms，實際間隔請以 `t_ms` 為準。若要在 USB 拔除期間運行，Nucleo 仍需由另一個合規電源供電；單獨拔掉唯一的 USB 電源，車不會運作。STM32F446RE 的最後一個 128 KB Flash Sector 專供遙測記錄使用，linker 已將程式可用區限制在前 384 KB。新版 Flash 格式會保存每次測試的參數；韌體仍支援下載舊版 Flash 記錄，但舊記錄沒有參數欄位，CSV 會將其標示為未知。燒錄新版韌體前，請先下載任何待處理的舊記錄；新韌體可讀舊記錄，但舊版韌體無法讀取新版記錄。
 
 ---
 

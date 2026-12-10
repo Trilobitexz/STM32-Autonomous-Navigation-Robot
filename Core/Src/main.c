@@ -44,12 +44,15 @@
 #define AVOID_PASS_MS            900     // 前進繞過時間 (依障礙物長度調整)
 #define AVOID_RETURN_TIMEOUT_MS  1500    // 向右橫移找回黑線最長時間
 #define TEST_RUN_DURATION_MS     10000U  // 按下 B1 後執行 10 秒
+#define PID_UPDATE_INTERVAL_MS   20U     // PID 控制週期目標值
 #define TELEMETRY_INTERVAL_MS    100U   // 記錄頻率 10 Hz
+#define TELEMETRY_DISTANCE_MAX_AGE_MS (2U * SONAR_INTERVAL_MS)
 #define TELEMETRY_MAX_SAMPLES    ((TEST_RUN_DURATION_MS / TELEMETRY_INTERVAL_MS) + 2U)
 #define FLASH_LOG_BASE_ADDRESS  0x08060000UL  // 保留 STM32F446RE Sector 7
 #define FLASH_LOG_SECTOR_BYTES  0x00020000UL  // Sector 7: 128 KB
 #define FLASH_LOG_MAGIC         0x5049444CUL
-#define FLASH_LOG_VERSION       1U
+#define FLASH_LOG_LEGACY_VERSION 1U
+#define FLASH_LOG_VERSION       2U
 // 設為 1 可暫時使用 Nucleo USB VCP 經 USART2/UART5 橋接 HC-05 AT 指令；平常保持 0。
 #define ENABLE_HC05_AT_BRIDGE     0
 /* USER CODE END PD */
@@ -68,6 +71,7 @@ UART_HandleTypeDef huart5;
 PID_Controller line_pid;
 float   last_line_error = 0.0f;
 float   last_dist_cm    = 99.0f;
+static uint32_t last_dist_tick = 0U;
 uint8_t car_running     = 0;     // 上電先停車，放開 B1 後按下才開始 10 秒測試
 
 typedef struct {
@@ -84,16 +88,43 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t sample_count;
+} LegacyFlashLogHeader;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_count;
+    uint32_t run_started_tick;
+    float base_rpm;
+    float line_kp;
+    float line_ki;
+    float line_kd;
+    float line_integral_limit;
+    float line_output_limit;
+    float wheel_kp[4];
+    float wheel_ki[4];
+    float wheel_kd[4];
+    float wheel_integral_limit;
+    float wheel_output_limit;
+    float wheel_rpm_filter_tau_s;
+    float encoder_ppr;
+    uint32_t test_duration_ms;
+    uint32_t telemetry_interval_ms;
+    uint32_t pid_update_interval_ms;
 } FlashLogHeader;
 
+_Static_assert((sizeof(FlashLogHeader) % sizeof(uint32_t)) == 0U,
+               "Flash log header must be word aligned");
+
 static RunLogSample run_log[TELEMETRY_MAX_SAMPLES];
+static FlashLogHeader active_run_config;
 static uint16_t run_log_count = 0U;
 static uint8_t run_log_ready = 0U;
+static uint32_t loaded_flash_version = 0U;
 static uint32_t run_started_tick = 0U;
 static uint32_t run_last_sample_tick = 0U;
-static uint8_t telemetry_track_bits = 0U;
-static float telemetry_line_error = 0.0f;
 static float telemetry_turn_rpm = 0.0f;
+static uint8_t Get_Normalized_Track(void);
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -164,14 +195,25 @@ static const FlashLogHeader *Get_Flash_Log_Header(void) {
 }
 
 static uint8_t Load_Flash_Log(void) {
-    const FlashLogHeader *header = Get_Flash_Log_Header();
-    if (header->magic != FLASH_LOG_MAGIC ||
-        header->version != FLASH_LOG_VERSION ||
-        header->sample_count == 0U ||
-        header->sample_count > TELEMETRY_MAX_SAMPLES) {
+    const LegacyFlashLogHeader *legacy_header =
+        (const LegacyFlashLogHeader *)FLASH_LOG_BASE_ADDRESS;
+    if (legacy_header->magic != FLASH_LOG_MAGIC ||
+        (legacy_header->version != FLASH_LOG_LEGACY_VERSION &&
+         legacy_header->version != FLASH_LOG_VERSION) ||
+        legacy_header->sample_count == 0U ||
+        legacy_header->sample_count > TELEMETRY_MAX_SAMPLES) {
         return 0U;
     }
-    run_log_count = (uint16_t)header->sample_count;
+
+    size_t header_size = (legacy_header->version == FLASH_LOG_LEGACY_VERSION)
+        ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
+    if ((header_size + ((size_t)legacy_header->sample_count * sizeof(RunLogSample))) >
+        FLASH_LOG_SECTOR_BYTES) {
+        return 0U;
+    }
+
+    run_log_count = (uint16_t)legacy_header->sample_count;
+    loaded_flash_version = legacy_header->version;
     return 1U;
 }
 
@@ -196,13 +238,29 @@ static HAL_StatusTypeDef Save_Run_Log_To_Flash(void) {
         return HAL_ERROR;
     }
 
+    FlashLogHeader header = active_run_config;
+    header.magic = FLASH_LOG_MAGIC;
+    header.version = FLASH_LOG_VERSION;
+    header.sample_count = run_log_count;
+
     HAL_StatusTypeDef status = HAL_OK;
     uint32_t address = FLASH_LOG_BASE_ADDRESS + (uint32_t)sizeof(FlashLogHeader);
     uint32_t word_count = ((uint32_t)run_log_count * (uint32_t)sizeof(RunLogSample)) / sizeof(uint32_t);
     const uint8_t *sample_bytes = (const uint8_t *)run_log;
 
     HAL_FLASH_Unlock();
+    // Keep magic erased until the metadata and all samples have been written.
+    const uint8_t *header_bytes = (const uint8_t *)&header;
+    for (uint32_t offset = sizeof(uint32_t); offset < sizeof(header); offset += sizeof(uint32_t)) {
+        uint32_t word;
+        memcpy(&word, header_bytes + offset, sizeof(word));
+        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                   FLASH_LOG_BASE_ADDRESS + offset, word);
+        if (status != HAL_OK) break;
+    }
+
     for (uint32_t i = 0U; i < word_count; i++) {
+        if (status != HAL_OK) break;
         uint32_t word;
         memcpy(&word, sample_bytes + (i * sizeof(uint32_t)), sizeof(word));
         status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address, word);
@@ -210,17 +268,7 @@ static HAL_StatusTypeDef Save_Run_Log_To_Flash(void) {
         address += sizeof(uint32_t);
     }
 
-    // 寫入資料與標頭後才寫 magic，避免掉電時把不完整記錄視為有效。
-    if (status == HAL_OK) {
-        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
-                                   FLASH_LOG_BASE_ADDRESS + sizeof(uint32_t),
-                                   FLASH_LOG_VERSION);
-    }
-    if (status == HAL_OK) {
-        status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
-                                   FLASH_LOG_BASE_ADDRESS + 2U * sizeof(uint32_t),
-                                   run_log_count);
-    }
+    // Write magic last so interrupted metadata or sample writes are rejected.
     if (status == HAL_OK) {
         status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
                                    FLASH_LOG_BASE_ADDRESS,
@@ -228,6 +276,34 @@ static HAL_StatusTypeDef Save_Run_Log_To_Flash(void) {
     }
     HAL_FLASH_Lock();
     return status;
+}
+
+static void Capture_Run_PID_Config(void) {
+    memset(&active_run_config, 0, sizeof(active_run_config));
+    active_run_config.magic = FLASH_LOG_MAGIC;
+    active_run_config.version = FLASH_LOG_VERSION;
+    active_run_config.run_started_tick = run_started_tick;
+    active_run_config.base_rpm = BASE_RPM;
+    active_run_config.line_kp = line_pid.Kp;
+    active_run_config.line_ki = line_pid.Ki;
+    active_run_config.line_kd = line_pid.Kd;
+    active_run_config.line_integral_limit = line_pid.integral_limit;
+    active_run_config.line_output_limit = line_pid.output_limit;
+    active_run_config.wheel_integral_limit = WHEEL_PID_INTEGRAL_LIMIT;
+    active_run_config.wheel_output_limit = WHEEL_PID_OUTPUT_LIMIT;
+    active_run_config.wheel_rpm_filter_tau_s = WHEEL_RPM_FILTER_TAU_S;
+    active_run_config.encoder_ppr = ENCODER_PPR;
+    active_run_config.test_duration_ms = TEST_RUN_DURATION_MS;
+    active_run_config.telemetry_interval_ms = TELEMETRY_INTERVAL_MS;
+    active_run_config.pid_update_interval_ms = PID_UPDATE_INTERVAL_MS;
+
+    for (uint8_t i = 0U; i < 4U; i++) {
+        Motor_PID_Get_Gains((uint8_t)(i + 1U),
+                            &active_run_config.wheel_kp[i],
+                            &active_run_config.wheel_ki[i],
+                            &active_run_config.wheel_kd[i],
+                            NULL, NULL);
+    }
 }
 
 static HAL_StatusTypeDef Invalidate_Flash_Log(void) {
@@ -246,7 +322,11 @@ static void Finish_Test_Run(void) {
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     PID_Reset(&line_pid);
     Motor_PID_Reset();
-    run_log_ready = (Save_Run_Log_To_Flash() == HAL_OK) ? 1U : 0U;
+    HAL_StatusTypeDef save_status = Save_Run_Log_To_Flash();
+    run_log_ready = (save_status == HAL_OK) ? 1U : 0U;
+    if (run_log_ready) {
+        loaded_flash_version = FLASH_LOG_VERSION;
+    }
     if (!run_log_ready) printf("#FLASH_ERROR,SAVE\r\n");
 }
 
@@ -311,10 +391,12 @@ static void Capture_Run_Telemetry(void) {
 
     run_last_sample_tick = now;
     RunLogSample *sample = &run_log[run_log_count++];
+    sample->track_bits = Get_Normalized_Track();
+    float sample_last_error = last_line_error;
+    sample->line_error = Get_Line_Error(sample->track_bits, &sample_last_error);
     sample->t_ms = now - run_started_tick;
-    sample->dist_cm = last_dist_cm;
-    sample->track_bits = telemetry_track_bits;
-    sample->line_error = telemetry_line_error;
+    sample->dist_cm = ((now - last_dist_tick) <= TELEMETRY_DISTANCE_MAX_AGE_MS)
+        ? last_dist_cm : 999.0f;
     sample->turn_rpm = telemetry_turn_rpm;
     for (uint8_t i = 0U; i < 4U; i++) {
         sample->target_rpm[i] = Motor_Get_Target_RPM((uint8_t)(i + 1U));
@@ -341,12 +423,60 @@ static void Dump_Run_Log(void) {
         return;
     }
 
+    if (loaded_flash_version == FLASH_LOG_VERSION) {
+        const FlashLogHeader *config = Get_Flash_Log_Header();
+        char config_line[384];
+        int config_length = snprintf(config_line, sizeof(config_line),
+            "#CONFIG,2,%lu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",
+            (unsigned long)config->run_started_tick,
+            config->base_rpm,
+            config->line_kp, config->line_ki, config->line_kd,
+            config->line_integral_limit, config->line_output_limit,
+            config->wheel_kp[0], config->wheel_ki[0], config->wheel_kd[0]);
+        if (config_length < 0 || (size_t)config_length >= sizeof(config_line)) return;
+        size_t config_used = (size_t)config_length;
+
+        for (uint8_t i = 1U; i < 4U; i++) {
+            config_length = snprintf(config_line + config_used,
+                                     sizeof(config_line) - config_used,
+                                     ",%.6f,%.6f,%.6f",
+                                     config->wheel_kp[i],
+                                     config->wheel_ki[i],
+                                     config->wheel_kd[i]);
+            if (config_length < 0 ||
+                (size_t)config_length >= sizeof(config_line) - config_used) return;
+            config_used += (size_t)config_length;
+        }
+
+        config_length = snprintf(config_line + config_used,
+                                 sizeof(config_line) - config_used,
+                                 ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu\r\n",
+                                 config->wheel_integral_limit,
+                                 config->wheel_output_limit,
+                                 config->wheel_rpm_filter_tau_s,
+                                 config->encoder_ppr,
+                                 (unsigned long)config->test_duration_ms,
+                                 (unsigned long)config->telemetry_interval_ms,
+                                 (unsigned long)config->pid_update_interval_ms);
+        if (config_length < 0 ||
+            (size_t)config_length >= sizeof(config_line) - config_used) return;
+        config_used += (size_t)config_length;
+        HAL_UART_Transmit(&huart2, (uint8_t *)config_line,
+                          (uint16_t)config_used, HAL_MAX_DELAY);
+    } else {
+        static const char legacy_config[] = "#CONFIG,UNKNOWN,1\r\n";
+        HAL_UART_Transmit(&huart2, (uint8_t *)legacy_config,
+                          (uint16_t)(sizeof(legacy_config) - 1U), HAL_MAX_DELAY);
+    }
+
     n = snprintf(line, sizeof(line), "#DUMP_BEGIN,%u\r\n", (unsigned int)run_log_count);
     if (n > 0) HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, HAL_MAX_DELAY);
     HAL_UART_Transmit(&huart2, (uint8_t *)header, (uint16_t)(sizeof(header) - 1U), HAL_MAX_DELAY);
 
+    size_t header_size = (loaded_flash_version == FLASH_LOG_LEGACY_VERSION)
+        ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
     const RunLogSample *flash_samples =
-        (const RunLogSample *)(FLASH_LOG_BASE_ADDRESS + sizeof(FlashLogHeader));
+        (const RunLogSample *)(FLASH_LOG_BASE_ADDRESS + header_size);
     for (uint16_t i = 0U; i < run_log_count; i++) {
         char row[160];
         int row_length = Format_PID_Telemetry(row, sizeof(row), &flash_samples[i]);
@@ -369,6 +499,7 @@ static void Acknowledge_Run_Log(void) {
     } else {
         run_log_count = 0U;
         run_log_ready = 0U;
+        loaded_flash_version = 0U;
         message = "#ACK_OK\r\n";
     }
     HAL_UART_Transmit(&huart2, (uint8_t *)message, (uint16_t)strlen(message), HAL_MAX_DELAY);
@@ -509,7 +640,7 @@ static uint8_t Run_PID_Delay(uint32_t duration_ms) {
         }
         if (Run_Time_Expired()) return 0;
         uint32_t now = HAL_GetTick();
-        if (now - last_tick >= 20) {
+        if (now - last_tick >= PID_UPDATE_INTERVAL_MS) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
@@ -521,6 +652,7 @@ static uint8_t Run_PID_Delay(uint32_t duration_ms) {
 
 // 90 度直角專用轉彎函式 (dir: -1 = 左轉 90 度, +1 = 右轉 90 度)
 static void Turn_90_Degree(int8_t dir) {
+    telemetry_turn_rpm = 0.0f;
     // 1. 先微微前進，讓輪子中心更靠近直角轉折點
     if (TURN_90_NUDGE_MS > 0) {
         float nudge_rpm = BASE_RPM * 0.7f;
@@ -546,11 +678,10 @@ static void Turn_90_Degree(int8_t dir) {
         }
         if (Run_Time_Expired()) return;
         uint32_t now = HAL_GetTick();
-        if (now - last_tick >= 20) {
+        if (now - last_tick >= PID_UPDATE_INTERVAL_MS) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            telemetry_track_bits = Get_Normalized_Track();
             telemetry_turn_rpm = (dir < 0) ? -TURN_90_RPM : TURN_90_RPM;
             Update_Motors_And_Log(actual_dt);
 
@@ -571,6 +702,7 @@ static void Turn_90_Degree(int8_t dir) {
 #if ENABLE_ULTRASONIC_AVOID
 // 麥克納姆輪橫移避障流程 (支援藍色按鈕隨時中斷)
 static void Obstacle_Avoidance_Routine(void) {
+    telemetry_turn_rpm = 0.0f;
     Car_Stop();
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     Motor_PID_Reset();
@@ -595,11 +727,10 @@ static void Obstacle_Avoidance_Routine(void) {
         }
         if (Run_Time_Expired()) return;
         uint32_t now = HAL_GetTick();
-        if (now - last_tick >= 20) {
+        if (now - last_tick >= PID_UPDATE_INTERVAL_MS) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            telemetry_track_bits = Get_Normalized_Track();
             Update_Motors_And_Log(actual_dt);
             if (Get_Normalized_Track() != 0x00) {
                 break;
@@ -697,10 +828,11 @@ int main(void)
               run_log_count = 0U;
               car_running = 1U;
               run_started_tick = HAL_GetTick();
+              last_dist_cm = 999.0f;
+              last_dist_tick = run_started_tick;
+              Capture_Run_PID_Config();
               run_last_sample_tick = run_started_tick;
               last_pid_tick = run_started_tick;
-              telemetry_track_bits = 0U;
-              telemetry_line_error = 0.0f;
               telemetry_turn_rpm = 0.0f;
               PID_Reset(&line_pid);
               Motor_PID_Reset();
@@ -728,12 +860,15 @@ int main(void)
           // 過濾異常 0 值或超過 400cm 的無效讀數
           if (d >= 2.0f && d <= 400.0f) {
               last_dist_cm = d;
+              last_dist_tick = HAL_GetTick();
               if (d < AVOID_DIST_CM) {
                   obstacle_hits++;
               } else {
                   obstacle_hits = 0;
               }
           } else {
+              last_dist_cm = 999.0f;
+              last_dist_tick = HAL_GetTick();
               obstacle_hits = 0;
           }
 
@@ -748,7 +883,7 @@ int main(void)
 #endif
 
       // 2. 每 20ms 執行一次循跡決策與串級 PID 更新
-      if (now - last_pid_tick >= 20) {
+      if (now - last_pid_tick >= PID_UPDATE_INTERVAL_MS) {
           float actual_dt = (float)(now - last_pid_tick) / 1000.0f;
           // 保護 dt 上限，避免超音波測距耗時造成 PID 積分/微分突波
           if (actual_dt > 0.05f) actual_dt = 0.02f;
@@ -756,11 +891,9 @@ int main(void)
 
           // 讀取並標準化 5 路循跡 (黑=1, 白=0)
           uint8_t trk = Get_Normalized_Track();
-          telemetry_track_bits = trk;
 
           // A. 攔截左 90 度直角：11100 (0x1C) 或 11110 (0x1E)
           if (trk == 0x1C || trk == 0x1E) {
-              telemetry_line_error = last_line_error;
               telemetry_turn_rpm = 0.0f;
               Turn_90_Degree(-1);
               last_pid_tick = HAL_GetTick();
@@ -768,7 +901,6 @@ int main(void)
           }
           // B. 攔截右 90 度直角：00111 (0x07) 或 01111 (0x0F)
           else if (trk == 0x07 || trk == 0x0F) {
-              telemetry_line_error = last_line_error;
               telemetry_turn_rpm = 0.0f;
               Turn_90_Degree(1);
               last_pid_tick = HAL_GetTick();
@@ -776,7 +908,6 @@ int main(void)
           }
           // C. 衝出黑線 (全白 00000)：依衝出前最後誤差方向原地找回黑線
           else if (trk == 0x00) {
-              telemetry_line_error = last_line_error;
               telemetry_turn_rpm = 0.0f;
               if (last_line_error < 0.0f) {
                   Car_Set_Target_RPM(-RECOVER_RPM, -RECOVER_RPM, RECOVER_RPM, RECOVER_RPM);
@@ -793,7 +924,6 @@ int main(void)
           // D. 一般直線與緩彎：串級 PID 控制
           float error = Get_Line_Error(trk, &last_line_error);
           float turn_rpm = PID_Compute(&line_pid, error, actual_dt);
-          telemetry_line_error = error;
           telemetry_turn_rpm = turn_rpm;
 
           float left_target  = BASE_RPM + turn_rpm;

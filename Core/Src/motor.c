@@ -41,7 +41,6 @@ static const int8_t enc_dir[4] = {ENC_DIR_FL, ENC_DIR_RL, ENC_DIR_FR, ENC_DIR_RR
 static const float wheel_kp_scale[4] = {1.5f, 1.5f, 1.5f, 1.5f};
 static const float wheel_ki_scale[4] = {1.0f, 1.0f, 1.2f, 1.2f};
 static const float wheel_kd_scale[4] = {0.5f, 0.5f, 0.5f, 0.5f};
-#define WHEEL_RPM_FILTER_TAU_S  0.04f
 
 // 取得對應輪子的編碼器計數值
 static uint16_t Read_Raw_Encoder(uint8_t idx) {
@@ -175,13 +174,25 @@ void Motor_PID_Init(float kp, float ki, float kd) {
         // 限制積分項，避免加減速與轉向時累積過多 PWM 輸出。
         PID_Init(&wheel_pid[i], kp * wheel_kp_scale[i],
                  ki * wheel_ki_scale[i], kd * wheel_kd_scale[i],
-                 100.0f, 1000.0f);
+                 WHEEL_PID_INTEGRAL_LIMIT, WHEEL_PID_OUTPUT_LIMIT);
         last_enc[i] = Read_Raw_Encoder(i);
         odom_pulse[i] = 0;
         target_rpm[i] = 0.0f;
         current_rpm[i] = 0.0f;
         previous_measured_rpm[i] = 0.0f;
     }
+}
+
+void Motor_PID_Get_Gains(uint8_t motor_id, float *kp, float *ki, float *kd,
+                         float *integral_limit, float *output_limit) {
+    if (motor_id < 1U || motor_id > 4U) return;
+
+    const PID_Controller *pid = &wheel_pid[motor_id - 1U];
+    if (kp != NULL) *kp = pid->Kp;
+    if (ki != NULL) *ki = pid->Ki;
+    if (kd != NULL) *kd = pid->Kd;
+    if (integral_limit != NULL) *integral_limit = pid->integral_limit;
+    if (output_limit != NULL) *output_limit = pid->output_limit;
 }
 
 void Motor_PID_Reset(void) {
