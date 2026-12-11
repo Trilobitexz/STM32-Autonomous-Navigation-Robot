@@ -79,104 +79,87 @@ USART2 的韌體鮑率為 115200 bps；USB MATLAB 測試時，電腦使用 Nucle
 
 ### 系統資料路徑與元件互動
 
-下圖整理車輛運行時的感測、控制與馬達回授。主要控制迴圈約每 20 ms 更新循跡與輪速 PID；超音波約每 80 ms 檢查一次距離。
+以下將原本的大型總圖拆成四個視角：循跡控制、編碼器回授與 Flash 記錄、UART 下載協定，以及供電與共地。各圖仍保留資料流、重要腳位和控制條件；完整接線對照也列在本節後方的表格。
+
+#### 感測、控制與馬達驅動
+
+主要控制迴圈目標約每 20 ms 執行一次。`main.c` 根據按鈕、循跡感測和超音波距離選擇一般循跡或特殊動作，再交給四輪速度 PID 驅動馬達。
 
 ```mermaid
-flowchart LR
-    subgraph Input[感測與操作輸入]
-        B1[ B1 按鈕<br/>PC13 GPIO ]
-        Track[ TCRT5000 五路循跡<br/>PB13 PB14 PB15 PB1 PB2 ]
-        Sonar[ HC-SR04<br/>Trig PC10 / Echo PC11 ]
-        Enc[ 四輪霍爾編碼器<br/>A/B 正交脈波 ]
-    end
-
-    subgraph MCU[STM32F446RE 韌體]
-        Main[ main.c<br/>測試狀態與運行決策 ]
-        Sensor[ sensor.c<br/>循跡位元與線位置誤差 ]
-        Distance[ DWT 計時<br/>Echo 脈寬轉距離 ]
-        LinePID[ 循跡外環 PID<br/>約 20 ms ]
-        Maneuver[ 90°轉彎 / 脫線恢復<br/>避障定時動作 ]
-        Targets[ 四輪目標 RPM<br/>FL RL FR RR ]
-        RPM[ 硬體 Encoder Timer<br/>計數差換算 RPM / 里程 ]
-        WheelPID[ motor.c<br/>四輪速度內環 PID ]
-        Log[ 每 100 ms 擷取遙測<br/>RAM → 停車後寫 Flash ]
-    end
-
-    subgraph Drive[馬達驅動與車體]
-        Signals[ TIM1 PWM + GPIO 方向<br/>PA8–PA11 / IN1–IN8 ]
-        Drivers[ 兩片 L298N<br/>前輪板 / 後輪板 ]
-        Wheels[ 四顆麥克納姆輪馬達 ]
-    end
-
-    B1 -->|按鈕數位電位| Main
-    Track -->|五路 GPIO 數位訊號| Sensor
-    Sensor -->|循跡狀態 / 誤差| Main
-    Main -->|一般循跡| LinePID
-    LinePID -->|左右差速 RPM| Targets
-    Main -->|直角、脫線或避障分支| Maneuver
-    Maneuver -->|動作目標 RPM| Targets
+flowchart TB
+    B1[B1 藍色按鈕<br/>PC13 GPIO] --> Main
+    Track[TCRT5000 五路循跡<br/>PB13 / PB14 / PB15 / PB1 / PB2] --> Sensor
+    Sensor[sensor.c<br/>循跡位元與加權線位置誤差] --> Main[main.c<br/>測試狀態與運行決策]
     Main -->|PC10 觸發脈波| Sonar
-    Sonar -->|PC11 Echo 脈寬| Distance
-    Distance -->|距離門檻判斷| Main
-    Targets --> WheelPID
-    Enc -->|TIM2/TIM4/TIM5/TIM3 正交計數| RPM
-    RPM -->|實際 RPM 回授| WheelPID
-    WheelPID -->|速度修正量| Signals
-    Signals -->|PWM 調速 + GPIO 正反轉| Drivers
-    Drivers -->|馬達電流輸出| Wheels
-    Wheels -.->|車體移動改變感測值| Track
-    Wheels -.->|輪軸轉動產生 A/B 脈波| Enc
-    Main -.->|循跡、距離、目標 RPM| Log
-    RPM -.->|四輪實際 RPM| Log
+    Sonar[HC-SR04<br/>Trig PC10 / Echo PC11] --> Distance[DWT 計時<br/>Echo 脈寬換算距離]
+    Distance -->|約每 80 ms 檢查距離門檻| Main
+    Main -->|一般循跡| LinePID[循跡外環 PID<br/>目標週期約 20 ms]
+    LinePID -->|左右差速 RPM| Targets[四輪目標 RPM<br/>FL / RL / FR / RR]
+    Main -->|直角轉彎、脫線恢復或避障| Maneuver[特殊動作流程<br/>轉向或定時動作]
+    Maneuver -->|動作目標 RPM| Targets
+    Targets --> WheelPID[motor.c<br/>四輪速度內環 PID]
+    WheelPID --> Signals[TIM1 PWM + GPIO 方向<br/>PA8–PA11 / IN1–IN8]
+    Signals -->|PWM 調速與正反轉| Drivers[兩片 L298N<br/>前輪板 / 後輪板]
+    Drivers --> Motors[四顆麥克納姆輪馬達]
 ```
 
-遙測下載與供電路徑如下。UART 以文字列傳送遙測與測試設定；MATLAB 將每次測試追加至 `pid_history.csv`，並在圖表及 CSV 寫入成功後回覆 `ACK`。
+五路循跡感測器的 GPIO 狀態由 `sensor.c` 轉成線位置誤差，正常範圍約為 `-2` 至 `+2`；全白時使用最後循跡方向進行搜尋。外環輸出左右輪差速 RPM。直角轉彎、脫線恢復和避障會切換到特殊動作流程，直接提供四輪目標 RPM。四輪速度內環分別控制 FL、RL、FR、RR；`TIM1` 輸出 PWM，GPIO 決定旋轉方向。
+
+#### 編碼器回授與 Flash 記錄
 
 ```mermaid
-flowchart LR
-    subgraph Telemetry[測試記錄與下載]
-        Samples[運行取樣<br/>循跡 / 距離 / 四輪 RPM]
-        Flash[STM32 內部 Flash<br/>Sector 7]
-        UART[USART2 PA2 TX / PA3 RX<br/>115200 bps, 8-N-1]
-        Parser[main.c UART 命令處理<br/>DUMP / ACK]
-        VCP[Nucleo ST-Link<br/>USB Virtual COM Port]
-        MATLAB[MATLAB live_pid_plot<br/>遙測 / PID 設定 → pidTelemetry / PNG / CSV]
-        Archive[pid_history.csv<br/>逐筆樣本與每次測試參數]
-    end
-    Samples -->|停車時保存| Flash
-    MATLAB -->|DUMP / ACK 指令| VCP
-    VCP -->|USB VCP 傳送指令至 USART2| UART
-    UART -->|收到命令| Parser
-    Parser -->|DUMP 時讀取記錄| Flash
-    Flash -->|DUMP_BEGIN、資料列、DUMP_END| UART
-    Parser -->|收到 ACK 後清除記錄| Flash
-    UART -->|USART2 回傳遙測文字| VCP
-    VCP -->|序列資料| MATLAB
-    MATLAB -->|PNG 與 CSV 匯出成功後| Parser
-    MATLAB -->|追加本次取樣與摘要欄位| Archive
-
-    subgraph Power[供電與共同參考]
-        Battery[2S 18650<br/>7.4–8.4 V]
-        L298NPower[L298N #1 與 #2<br/>馬達電源端]
-        Reg5V[單一穩壓 5 V 來源<br/>擇一使用 L298N 板載穩壓或降壓模組]
-        Nucleo[Nucleo-F446RE]
-        Sensor5V[TCRT5000 / HC-SR04<br/>5 V]
-        Encoder3V3[霍爾編碼器<br/>3.3 V]
-        GND[共同 GND]
-    end
-    Battery -->|馬達電源| L298NPower
-    Battery -->|降壓模組輸入（選用）| Reg5V
-    L298NPower -.->|若取板載 5 V，只接其中一片| Reg5V
-    Reg5V --> Nucleo
-    Nucleo --> Sensor5V
-    Nucleo --> Encoder3V3
-    Battery --- GND
-    L298NPower --- GND
-    Reg5V --- GND
-    Nucleo --- GND
-    Sensor5V --- GND
-    Encoder3V3 --- GND
+flowchart TB
+    Motors[四輪馬達與車體移動] -.-> Track[TCRT5000 感測線狀態]
+    Motors -.-> Enc[四輪霍爾編碼器<br/>A/B 正交脈波]
+    Enc -->|TIM2 / TIM4 / TIM5 / TIM3 計數| RPM[編碼器差值換算<br/>四輪 RPM 與累積里程]
+    RPM -->|實際 RPM 回授| WheelPID[四輪速度 PID]
+    Main[循跡 / 距離 / 目標 RPM] -.-> Log[名目每 100 ms 擷取遙測<br/>先存 RAM]
+    RPM -.-> Log
+    Log -->|停車後寫入| Flash[STM32 內部 Flash<br/>Sector 7]
 ```
+
+編碼器 A/B 相脈波由硬體 Encoder Timer 計數，韌體以計數差換算實際 RPM，並累積輪軸里程；實際 RPM 回授給每顆輪子的速度 PID。遙測以 100 ms 為名目取樣週期，記錄循跡狀態、距離、四輪目標和實際 RPM。控制流程阻塞時，樣本間隔可能變長，請以資料列的 `t_ms` 判讀實際時間。測試進行中先保存在 RAM，停車後才寫入 Flash Sector 7；里程目前是編碼器累積計數能力，避障的橫移和前進階段仍依設定時間執行。
+
+#### UART 遙測下載與匯出 ACK
+
+USART2 使用 `PA2` TX、`PA3` RX，設定為 `115200 bps, 8-N-1`，經 Nucleo ST-Link USB Virtual COM Port 與 MATLAB 通訊。韌體以文字列傳送設定和遙測資料，MATLAB 工作區提供 `pidTelemetry`，輸出 PNG 與 `pid_history.csv`；PNG 和 CSV 都成功後才送出 `ACK` 清除 Flash 記錄。
+
+```mermaid
+flowchart TB
+    Run[測試取樣<br/>循跡 / 距離 / 四輪 RPM] -->|停車時保存| Flash[STM32 內部 Flash<br/>Sector 7]
+    MATLAB[MATLAB live_pid_plot<br/>pidTelemetry / PNG / CSV] -->|DUMP 指令| VCP[Nucleo ST-Link<br/>USB Virtual COM Port]
+    VCP --> UART[USART2<br/>PA2 TX / PA3 RX<br/>115200 bps, 8-N-1]
+    UART --> Parser[main.c UART 命令處理<br/>DUMP / ACK]
+    Parser -->|DUMP 時讀取記錄| Flash
+    Flash -->|DUMP_BEGIN、資料列、DUMP_END| Parser
+    Parser --> UART --> VCP -->|序列資料| MATLAB
+    MATLAB -->|兩張 PNG 與 CSV 寫入成功後 ACK| VCP
+    VCP --> UART --> Parser
+    Parser -->|收到 ACK 後清除記錄| Flash
+    MATLAB -->|逐筆樣本、PID 設定與摘要| Archive[pid_history.csv]
+```
+
+MATLAB 先送 `DUMP`，韌體依序回傳 `#CONFIG` 設定列、`#DUMP_BEGIN,<sample_count>` 樣本數、遙測欄位標頭、逐筆資料列與 `#DUMP_END`。資料列包含循跡誤差、距離、感測器位元、轉向輸出，以及 FL、RL、FR、RR 的目標與實際 RPM。Flash v2 的設定列提供該次測試 PID 參數和控制條件；舊版 Flash 沒有這些欄位，會以未知設定標示。匯出流程先產生並檢查兩張 300 DPI PNG，再將逐樣本資料及摘要追加到 `pid_history.csv`；只有兩種檔案都確認成功才送 `ACK`。韌體清除記錄成功後回覆 `#ACK_OK`。若匯出失敗，Flash 記錄保留以便重試。
+
+#### 供電與共同接地
+
+```mermaid
+flowchart TB
+    Battery[2S 18650 電池組<br/>標稱 7.4 V / 充飽約 8.4 V] -->|馬達電源端| Drivers[L298N #1 前輪板<br/>L298N #2 後輪板]
+    Battery -->|降壓模組輸入（選用）| Supply[單一穩壓 5 V 來源<br/>降壓模組]
+    Drivers -.->|可取其中一片板載 5 V| Supply
+    Supply --> Nucleo[Nucleo-F446RE<br/>依板上跳線選擇 5 V 輸入]
+    Nucleo -->|5 V| Sensors[TCRT5000 / HC-SR04]
+    Nucleo -->|3.3 V| Encoders[四組霍爾編碼器]
+    Battery --- GND[共同 GND]
+    Drivers --- GND
+    Supply --- GND
+    Nucleo --- GND
+    Sensors --- GND
+    Encoders --- GND
+```
+
+兩片 L298N 的馬達電源端並聯接 2S 電池。Nucleo 使用單一穩壓 5 V 來源：可選一片 L298N 的板載 5 V，或使用獨立降壓模組；不可將兩片 L298N 的 5 V 輸出並聯。TCRT5000 和 HC-SR04 使用 5 V，霍爾編碼器使用 3.3 V；確認感測器輸出符合 STM32 GPIO 電壓規格。電池負極、L298N、Nucleo 和所有感測器地線必須共地。Nucleo 連接 USB 進行 MATLAB 遙測時，也要依開發板供電方式避免 USB 5 V 與外部 5 V 電源互相回灌。
 
 | 連線 | 傳輸方式 | 說明 |
 | :--- | :--- | :--- |
