@@ -1,5 +1,7 @@
 function live_pid_plot()
-% Download one STM32 Flash run, plot it, append it to pid_history.csv, then ACK.
+% Archive one run, ACK after verified exports, then configure the next motor Kp.
+
+closePidPlotFigures();
 
 portName = "COM3";
 baudRate = 115200;
@@ -12,27 +14,40 @@ if ~isfolder(outputDir)
 end
 checkFolderWritable(outputDir);
 
-csvPath = fullfile(outputDir, "pid_history.csv");
+% Use character-vector paths for compatibility with MATLAB releases whose
+% copyfile/movefile implementations do not accept string scalars.
+csvPath = char(fullfile(outputDir, "pid_history.csv"));
+checkHistoryCsvWritable(csvPath);
 columnNames = ["t_ms", "dist_cm", "track_bits", "control_mode", ...
     "line_error", "line_pid_output", "turn_command_rpm", ...
     "fl_target_rpm", "fl_rpm", "rl_target_rpm", "rl_rpm", ...
     "fr_target_rpm", "fr_rpm", "rr_target_rpm", "rr_rpm"];
+odomGeometry = struct("wheelDiameterMm", 60, "wheelbaseMm", 120, ...
+    "frontTrackMm", 145, "rearTrackMm", 130);
+
+availablePorts = string(serialportlist("available"));
+if ~any(strcmpi(availablePorts, portName))
+    error("Configured port %s is not listed as available. MATLAB sees: %s. " + ...
+        "Update portName near the top of live_pid_plot.m.", ...
+        portName, formatPortList(availablePorts));
+end
+availablePortsText = formatPortList(availablePorts);
 
 device = serialport(portName, baudRate, "Timeout", 10);
 configureTerminator(device, "CR/LF");
 flush(device);
 writeline(device, "DUMP");
-disp("Requesting the saved run from STM32...");
+disp("Requesting the saved run from STM32 on " + portName + "...");
 
 configLine = "";
-response = strip(readline(device));
+response = readSerialLine(device, portName, "waiting for the DUMP response", availablePortsText);
 while ~startsWith(response, "#DUMP_BEGIN,")
     if startsWith(response, "#CONFIG,")
         configLine = response;
     elseif startsWith(response, "#DUMP_ERROR,")
         error("STM32 could not provide the log: %s", response);
     end
-    response = strip(readline(device));
+    response = readSerialLine(device, portName, "waiting for DUMP_BEGIN", availablePortsText);
 end
 config = parseFlashConfig(configLine);
 
@@ -41,14 +56,15 @@ if ~isfinite(expectedRows) || expectedRows < 1 || expectedRows ~= floor(expected
     error("STM32 returned an invalid sample count: %s", response);
 end
 
-header = strip(readline(device));
+header = readSerialLine(device, portName, "waiting for the telemetry header", availablePortsText);
 if header ~= strjoin(columnNames, ",")
     error("Unexpected telemetry header from STM32: %s", header);
 end
 
 data = nan(expectedRows, numel(columnNames));
 for row = 1:expectedRows
-    raw = strip(readline(device));
+    raw = readSerialLine(device, portName, sprintf("reading telemetry row %d of %d", ...
+        row, expectedRows), availablePortsText);
     values = str2double(split(raw, ",")).';
     if numel(values) ~= numel(columnNames) || any(~isfinite(values)) || ...
             values(4) ~= floor(values(4)) || values(4) < 0 || values(4) > 8
@@ -57,7 +73,7 @@ for row = 1:expectedRows
     data(row, :) = values;
 end
 
-endMarker = strip(readline(device));
+endMarker = readSerialLine(device, portName, "waiting for DUMP_END", availablePortsText);
 if endMarker ~= "#DUMP_END"
     error("STM32 log transfer did not finish cleanly: %s", endMarker);
 end
@@ -79,29 +95,34 @@ for k = 1:4
     telemetry.(wheelNames(k) + "_error_rpm") = ...
         data(:, targetColumns(k)) - data(:, actualColumns(k));
 end
-assignin('base', 'pidTelemetry', telemetry);
-disp("Telemetry is available in the MATLAB workspace as pidTelemetry.");
-
 wheelSummary = summarizeRun(data, expectedRows, config);
+odometry = estimateMecanumOdometry(data(:, 1), data(:, actualColumns), ...
+    wheelSummary.intervalValid, odomGeometry);
+telemetry.odom_x_cm = odometry.xMm / 10;
+telemetry.odom_y_cm = odometry.yMm / 10;
+telemetry.odom_heading_deg = rad2deg(odometry.headingRad);
+telemetry.odom_interval_valid = odometry.intervalValid;
+telemetry.odom_wheel_diameter_mm = repmat(odomGeometry.wheelDiameterMm, expectedRows, 1);
+telemetry.odom_wheelbase_mm = repmat(odomGeometry.wheelbaseMm, expectedRows, 1);
+telemetry.odom_front_track_mm = repmat(odomGeometry.frontTrackMm, expectedRows, 1);
+telemetry.odom_rear_track_mm = repmat(odomGeometry.rearTrackMm, expectedRows, 1);
+telemetry.base_pwm = repmat(config.values(28), expectedRows, 1);
+telemetry.motor_kp = repmat(config.values(29), expectedRows, 1);
 assignin('base', 'pidRunSummary', wheelSummary.table);
 printRunSummary(wheelSummary, config);
 
 timestamp = char(datetime("now", "Format", "yyyyMMdd_HHmmss_SSS"));
 exportedAt = char(datetime("now", "Format", "yyyy-MM-dd HH:mm:ss.SSS"));
 runId = makeRunId(data, config.values);
-experimentId = string(input("Experiment ID (e.g. SPD150_LINE_A_R1; Enter for automatic): ", "s"));
-experimentId = strtrim(experimentId);
-if strlength(experimentId) == 0
-    experimentId = "EXP_" + string(timestamp);
-else
-    experimentId = regexprep(experimentId, "[^A-Za-z0-9_-]", "_");
-end
-routeId = strtrim(string(input("Route ID/name (Enter if unknown): ", "s")));
-if strlength(routeId) == 0, routeId = "unspecified"; end
-batteryVoltageV = promptOptionalNumber("Battery voltage before this run (V; blank if not measured): ");
-payloadMassG = promptOptionalNumber("Robot payload mass (g; blank if unknown): ");
+experimentId = "";
+routeId = "";
+batteryVoltageV = "";
+payloadMassG = "";
 runTable = makeHistoryTable(data, columnNames, config, runId, experimentId, ...
-    routeId, batteryVoltageV, payloadMassG, exportedAt, wheelSummary);
+    routeId, batteryVoltageV, payloadMassG, exportedAt, wheelSummary, ...
+    odomGeometry, odometry);
+assignin('base', 'pidTelemetry', telemetry);
+disp("Telemetry is available in the MATLAB workspace as pidTelemetry.");
 
 timeSeconds = data(:, 1) / 1000;
 timeMax = max(timeSeconds);
@@ -112,14 +133,20 @@ textColor = [0.16 0.20 0.27];
 gridColor = [0.82 0.86 0.90];
 zeroColor = [0.48 0.53 0.59];
 if config.known
-    configTitle = sprintf("Line PID: Kp %.3g, Ki %.3g, Kd %.3g", ...
-        config.values(4), config.values(5), config.values(6));
+    if isfinite(config.values(29))
+        configTitle = sprintf("Line PID %.3g / %.3g / %.3g | Motor Kp %.3g | Base PWM %.0f", ...
+            config.values(4), config.values(5), config.values(6), ...
+            config.values(29), config.values(28));
+    else
+        configTitle = sprintf("Legacy config | Line PID %.3g / %.3g / %.3g | Motor Kp/PWM unknown", ...
+            config.values(4), config.values(5), config.values(6));
+    end
 else
     configTitle = "Legacy Flash log: PID settings unknown";
 end
 
 figureLine = figure("Name", "Line Following", "Color", "w", ...
-    "Position", [100 100 1000 820]);
+    "Position", [100 100 1000 820], "Visible", "off");
 layoutLine = tiledlayout(figureLine, 2, 1, "TileSpacing", "compact");
 sgtitle(layoutLine, configTitle, "Color", textColor, "FontWeight", "bold");
 axError = nexttile(layoutLine);
@@ -155,12 +182,13 @@ legend(axTurn, {"Line PID output (line-follow mode)", "Turn command"}, ...
     "Location", "best", "Box", "off");
 
 figureWheels = figure("Name", "Four Wheel Speed PID", "Color", "w", ...
-    "Position", [100 100 1100 850]);
+    "Position", [100 100 1100 850], "Visible", "off");
 layoutWheels = tiledlayout(figureWheels, 2, 2, "TileSpacing", "compact");
-if config.known
-    wheelTitle = sprintf("Four-wheel Speed Tracking | Base %.1f RPM", config.values(3));
+if config.known && isfinite(config.values(29))
+    wheelTitle = sprintf("Wheel Speed Tracking | Target base %.1f RPM | PWM feedforward %.0f | Motor Kp %.3g", ...
+        config.values(3), config.values(28), config.values(29));
 else
-    wheelTitle = "Four-wheel Speed Tracking | Base RPM unknown";
+    wheelTitle = "Wheel Speed Tracking | Legacy motor Kp/PWM unknown";
 end
 sgtitle(layoutWheels, wheelTitle, "Color", textColor, "FontWeight", "bold");
 wheelColors = [0.00 0.45 0.70; 0.00 0.62 0.45; ...
@@ -189,26 +217,126 @@ for k = 1:4
     end
 end
 
+% Keep this figure hidden until it is printed so GUI interaction cannot close
+% its handle during the export sequence.
+figureTrajectory = figure("Name", "Encoder Odometry Trajectory", "Color", "w", ...
+    "Position", [100 100 950 820], "Visible", "off");
+axTrajectory = axes(figureTrajectory);
+hold(axTrajectory, "on");
+[trajectoryX, trajectoryY] = breakTrajectoryAtGaps(odometry.xMm / 10, ...
+    odometry.yMm / 10, odometry.intervalValid);
+plot(axTrajectory, trajectoryX, trajectoryY, "Color", [0.00 0.45 0.70], ...
+    "LineWidth", 1.8);
+plot(axTrajectory, odometry.xMm(1) / 10, odometry.yMm(1) / 10, "o", ...
+    "MarkerFaceColor", [0.20 0.65 0.35], "MarkerEdgeColor", "none", ...
+    "MarkerSize", 8);
+plot(axTrajectory, odometry.xMm(end) / 10, odometry.yMm(end) / 10, "s", ...
+    "MarkerFaceColor", [0.85 0.33 0.10], "MarkerEdgeColor", "none", ...
+    "MarkerSize", 8);
+arrowStep = max(1, floor(expectedRows / 20));
+arrowIndices = 1:arrowStep:expectedRows;
+quiver(axTrajectory, odometry.xMm(arrowIndices) / 10, ...
+    odometry.yMm(arrowIndices) / 10, cos(odometry.headingRad(arrowIndices)), ...
+    sin(odometry.headingRad(arrowIndices)), 1.5, "Color", [0.85 0.33 0.10], ...
+    "LineWidth", 1.0, "MaxHeadSize", 1.5);
+grid(axTrajectory, "on");
+axis(axTrajectory, "equal");
+set(axTrajectory, "Color", "w", "XColor", textColor, "YColor", textColor, ...
+    "GridColor", gridColor, "GridAlpha", 0.75, "FontSize", 10, ...
+    "LineWidth", 0.8, "TickDir", "out");
+xlabel(axTrajectory, "Forward X (cm)");
+ylabel(axTrajectory, "Left Y (cm)");
+if isfinite(config.values(29))
+    trajectoryConfig = sprintf("Motor Kp %.3g | fixed PWM base %.0f/1000 | start (0,0, 0 deg)", ...
+        config.values(29), config.values(28));
+else
+    trajectoryConfig = "Motor Kp and PWM base unavailable in this legacy log";
+end
+title(axTrajectory, {sprintf("Encoder Odometry Estimate | %d timing gaps skipped", ...
+    sum(~odometry.intervalValid(1:end-1))), ...
+    sprintf("Wheel 60 mm | wheelbase 120 mm | front/rear track 145/130 mm | %s", ...
+    trajectoryConfig)}, ...
+    "Color", textColor);
+legend(axTrajectory, {"Estimated path", "Start", "End", "Heading"}, ...
+    "Location", "best", "Box", "off");
+hold(axTrajectory, "off");
+
 linePng = fullfile(outputDir, ['pid_line_' timestamp '.png']);
 wheelPng = fullfile(outputDir, ['pid_wheel_speed_' timestamp '.png']);
-drawnow;
-print(figureLine, linePng, '-dpng', '-r300');
-print(figureWheels, wheelPng, '-dpng', '-r300');
+trajectoryPng = fullfile(outputDir, ['pid_trajectory_' timestamp '.png']);
+printPng(figureLine, linePng);
+printPng(figureWheels, wheelPng);
+printPng(figureTrajectory, trajectoryPng);
 verifyPng(linePng);
 verifyPng(wheelPng);
+verifyPng(trajectoryPng);
+setVisibleIfValid([figureLine, figureWheels, figureTrajectory], "on");
 
 % Archive the run before ACK so a failed CSV write leaves Flash data available.
 appendHistoryCsv(csvPath, runTable, runId);
 writeline(device, "ACK");
-ack = strip(readline(device));
+ack = readSerialLine(device, portName, "waiting for ACK_OK", availablePortsText);
 if ack ~= "#ACK_OK"
     error("STM32 did not confirm log release: %s", ack);
 end
-clear device;
 
-fprintf("Saved 300 DPI PNGs:\n%s\n%s\n", linePng, wheelPng);
+fprintf("Saved 300 DPI PNGs:\n%s\n%s\n%s\n", linePng, wheelPng, trajectoryPng);
 fprintf("Appended run %s to:\n%s\n", runId, csvPath);
 disp("STM32 log acknowledged after PNG and CSV export.");
+
+nextMotorKp = promptNextMotorKp(config);
+if isfinite(nextMotorKp)
+    command = sprintf("SET_MOTOR_KP,%.6g", nextMotorKp);
+    writeline(device, command);
+    response = readSerialLine(device, portName, "waiting for the next motor Kp confirmation", ...
+        availablePortsText);
+    responseParts = split(response, ",");
+    appliedMotorKp = NaN;
+    if numel(responseParts) == 3
+        appliedMotorKp = str2double(responseParts(3));
+    end
+    if numel(responseParts) ~= 3 || responseParts(1) ~= "#PID_SET_OK" || ...
+            responseParts(2) ~= "MOTOR_KP" || ...
+            ~isfinite(appliedMotorKp) || ...
+            abs(appliedMotorKp - nextMotorKp) > max(1e-5, abs(nextMotorKp) * 1e-5)
+        error("Exports and ACK succeeded, but the next motor Kp was not applied: %s", response);
+    end
+    fprintf("Next motor Kp set to %.6g. Base PWM remains %u. Press B1 when the robot is ready.\n", ...
+        nextMotorKp, uint16(200));
+else
+    disp("Motor Kp unchanged. Base PWM remains 200. Press B1 when the robot is ready.");
+end
+clear device;
+end
+
+function closePidPlotFigures()
+% Prevent repeated exports from leaving old PID figures consuming resources.
+names = {"Line Following", "Four Wheel Speed PID", "Encoder Odometry Trajectory"};
+for k = 1:numel(names)
+    oldFigures = findall(groot, "Type", "figure", "Name", names{k});
+    if ~isempty(oldFigures)
+        close(oldFigures);
+    end
+end
+end
+
+function printPng(figureHandle, path)
+if ~isgraphics(figureHandle, "figure")
+    error("Cannot export PNG because its figure handle is no longer valid: %s", path);
+end
+if exist("exportgraphics", "file") == 2 || exist("exportgraphics", "builtin") == 5
+    exportgraphics(figureHandle, path, "Resolution", 300);
+else
+    print(figureHandle, path, "-dpng", "-r300");
+end
+end
+
+function setVisibleIfValid(figureHandles, visibility)
+for k = 1:numel(figureHandles)
+    if isgraphics(figureHandles(k), "figure")
+        set(figureHandles(k), "Visible", visibility);
+    end
+end
 end
 
 function checkFolderWritable(folder)
@@ -226,15 +354,80 @@ end
 delete(probePath);
 end
 
-function value = promptOptionalNumber(promptText)
-raw = strtrim(input(promptText, "s"));
-if strlength(string(raw)) == 0
-    value = NaN;
+function checkHistoryCsvWritable(csvPath)
+if ~isfile(csvPath)
     return;
 end
-value = str2double(raw);
-if ~isfinite(value) || value < 0
-    error("Expected a nonnegative numeric value or a blank response.");
+
+[fileId, message] = fopen(csvPath, "a");
+if fileId < 0
+    error("History CSV is open elsewhere or cannot be written: %s. " + ...
+        "Close it in any spreadsheet or text editor, then rerun live_pid_plot. MATLAB reported: %s", ...
+        csvPath, message);
+end
+fclose(fileId);
+end
+
+function line = readSerialLine(device, portName, stage, availablePortsText)
+buffer = '';
+timer = tic;
+while toc(timer) < device.Timeout
+    while device.NumBytesAvailable > 0
+        nextByte = read(device, 1, "uint8");
+        if isempty(nextByte)
+            continue;
+        end
+        nextChar = char(nextByte(1));
+        if nextChar == newline
+            line = strip(string(buffer));
+            if strlength(line) > 0
+                return;
+            end
+            buffer = '';
+        elseif nextChar ~= char(13)
+            buffer(end + 1) = nextChar; %#ok<AGROW>
+        end
+    end
+    pause(0.005);
+end
+error("No serial response on %s while %s. MATLAB currently lists: %s. " + ...
+    "That list was captured before MATLAB opened the port. Confirm portName is the " + ...
+    "ST-Link Virtual COM Port, baud is 115200, STM32 firmware is running, and no other " + ...
+    "app took over the port.", portName, stage, availablePortsText);
+end
+
+function formatted = formatPortList(ports)
+if isempty(ports)
+    formatted = "(none)";
+else
+    formatted = strjoin(ports, ", ");
+end
+end
+
+function nextMotorKp = promptNextMotorKp(config)
+minimumMotorKp = 0;
+maximumMotorKp = 40;
+if config.known && isfinite(config.values(29))
+    promptText = sprintf("Next motor Kp (%.0f-%.0f; Enter keeps %.6g): ", ...
+        minimumMotorKp, maximumMotorKp, config.values(29));
+else
+    promptText = sprintf("Next motor Kp (%.0f-%.0f; Enter keeps the current setting): ", ...
+        minimumMotorKp, maximumMotorKp);
+end
+
+while true
+    raw = strtrim(input(promptText, "s"));
+    if strlength(string(raw)) == 0
+        nextMotorKp = NaN;
+        return;
+    end
+    value = str2double(raw);
+    if isfinite(value) && value >= minimumMotorKp && value <= maximumMotorKp
+        nextMotorKp = value;
+        return;
+    end
+    fprintf("Enter a motor Kp from %.0f to %.0f, or press Enter to keep the current setting.\n", ...
+        minimumMotorKp, maximumMotorKp);
 end
 end
 
@@ -242,7 +435,7 @@ function config = parseFlashConfig(configLine)
 config.known = false;
 config.source = "legacy_unknown";
 config.version = 0;
-config.values = nan(27, 1);
+config.values = nan(29, 1);
 config.values(1) = 0;
 if strlength(configLine) == 0
     return;
@@ -253,17 +446,19 @@ if numel(tokens) == 3 && tokens(2) == "UNKNOWN"
     config.values(1) = str2double(tokens(3));
     return;
 end
-if numel(tokens) ~= 28 || tokens(1) ~= "#CONFIG"
+if ~ismember(numel(tokens), [28 30]) || tokens(1) ~= "#CONFIG"
     error("Malformed STM32 PID configuration line: %s", configLine);
 end
 values = str2double(tokens(2:end));
-if any(~isfinite(values)) || ~ismember(values(1), [2 3])
+if any(~isfinite(values)) || ~ismember(values(1), [2 3 4]) || ...
+        (values(1) == 4 && numel(values) ~= 29) || ...
+        (values(1) < 4 && numel(values) ~= 27)
     error("Unsupported or invalid STM32 PID configuration line: %s", configLine);
 end
 config.known = true;
 config.version = values(1);
 config.source = "flash_v" + string(values(1));
-config.values = values(:);
+config.values(1:numel(values)) = values(:);
 end
 
 function summary = summarizeRun(data, sampleCount, config)
@@ -297,11 +492,11 @@ summaryValues = {summary.lineMean, summary.lineMae, summary.lineRmse, ...
     summary.linePidTimeWeightedMae, summary.linePidTimeWeightedRmse, ...
     summary.linePidCoverageS, summary.sampleCount, summary.durationS, ...
     summary.coverageS, summary.validIntervalCount, summary.gapCount};
-summaryNames = {"line_error_sample_mean", "line_error_sample_mae", ...
+summaryNames = ["line_error_sample_mean", "line_error_sample_mae", ...
     "line_error_sample_rmse", "line_error_time_weighted_mae", ...
     "line_error_time_weighted_rmse", "line_pid_time_weighted_mae", ...
     "line_pid_time_weighted_rmse", "line_pid_coverage_s", "sample_count", ...
-    "duration_s", "time_weighted_coverage_s", "valid_interval_count", "gap_count"};
+    "duration_s", "time_weighted_coverage_s", "valid_interval_count", "gap_count"];
 
 for k = 1:4
     target = data(:, targetColumns(k));
@@ -325,9 +520,9 @@ for k = 1:4
         wheelNames(k) + "_time_weighted_rmse_rpm", ...
         wheelNames(k) + "_max_abs_error_rpm"];
     summaryValues = [summaryValues, num2cell(values)]; %#ok<AGROW>
-    summaryNames = [summaryNames, cellstr(labels)]; %#ok<AGROW>
+    summaryNames = [summaryNames, labels]; %#ok<AGROW>
 end
-summary.table = cell2table(summaryValues, "VariableNames", summaryNames);
+summary.table = cell2table(summaryValues, "VariableNames", cellstr(summaryNames));
 end
 
 function [weights, validIntervals, intervalMs] = makeTimeWeights(timeMs, config)
@@ -369,6 +564,7 @@ labels = ["unknown_legacy", "line_pid", "line_recovery", "turn_nudge", ...
 indices = modeCode + 1;
 indices(indices < 1 | indices > numel(labels)) = 1;
 names = labels(indices);
+names = reshape(names, [], 1);
 end
 
 function printRunSummary(summary, config)
@@ -391,31 +587,47 @@ end
 if config.known
     fprintf("Line PID Kp/Ki/Kd: %.6g / %.6g / %.6g\n", ...
         config.values(4), config.values(5), config.values(6));
+    if isfinite(config.values(29))
+        fprintf("Motor Kp %.6g; fixed PWM feedforward %.0f/1000 (%.1f%% duty)\n", ...
+            config.values(29), config.values(28), config.values(28) / 10);
+    end
 end
 end
 
 function runTable = makeHistoryTable(data, columnNames, config, runId, experimentId, ...
-    routeId, batteryVoltageV, payloadMassG, exportedAt, summary)
+    routeId, batteryVoltageV, payloadMassG, exportedAt, summary, odomGeometry, odometry)
 rowCount = size(data, 1);
 runTable = table(repmat(string(runId), rowCount, 1), ...
     repmat(string(experimentId), rowCount, 1), ...
     repmat(string(routeId), rowCount, 1), ...
-    repmat(batteryVoltageV, rowCount, 1), ...
-    repmat(payloadMassG, rowCount, 1), ...
+    repmat(string(batteryVoltageV), rowCount, 1), ...
+    repmat(string(payloadMassG), rowCount, 1), ...
     repmat(string(exportedAt), rowCount, 1), ...
     repmat(config.source, rowCount, 1), ...
     (1:rowCount).', ...
-    'VariableNames', {"run_id", "experiment_id", "route_id", "battery_voltage_v", ...
-    "payload_mass_g", "exported_at", "config_source", "sample_index"});
+    'VariableNames', cellstr(["run_id", "experiment_id", "route_id", ...
+    "battery_voltage_v", "payload_mass_g", "exported_at", ...
+    "config_source", "sample_index"]));
 
-configNames = {"flash_version", "run_started_tick", "base_rpm", ...
+configNames = ["flash_version", "run_started_tick", "base_rpm", ...
     "line_kp", "line_ki", "line_kd", "line_integral_limit", "line_output_limit", ...
     "fl_kp", "fl_ki", "fl_kd", "rl_kp", "rl_ki", "rl_kd", ...
     "fr_kp", "fr_ki", "fr_kd", "rr_kp", "rr_ki", "rr_kd", ...
     "wheel_integral_limit", "wheel_output_limit", "wheel_rpm_filter_tau_s", ...
-    "encoder_ppr", "test_duration_ms", "telemetry_interval_ms", "pid_update_interval_ms"};
+    "encoder_ppr", "test_duration_ms", "telemetry_interval_ms", "pid_update_interval_ms", ...
+    "base_pwm", "motor_kp"];
 configTable = array2table(repmat(config.values(:).', rowCount, 1), ...
-    "VariableNames", configNames);
+    "VariableNames", cellstr(configNames));
+odometryTable = table( ...
+    repmat(odomGeometry.wheelDiameterMm, rowCount, 1), ...
+    repmat(odomGeometry.wheelbaseMm, rowCount, 1), ...
+    repmat(odomGeometry.frontTrackMm, rowCount, 1), ...
+    repmat(odomGeometry.rearTrackMm, rowCount, 1), ...
+    odometry.xMm / 10, odometry.yMm / 10, rad2deg(odometry.headingRad), ...
+    double(odometry.intervalValid), ...
+    'VariableNames', cellstr(["odom_wheel_diameter_mm", "odom_wheelbase_mm", ...
+    "odom_front_track_mm", "odom_rear_track_mm", "odom_x_cm", "odom_y_cm", ...
+    "odom_heading_deg", "odom_interval_valid"]));
 telemetry = array2table(data, "VariableNames", cellstr(columnNames));
 telemetry.time_s = telemetry.t_ms / 1000;
 telemetry.line_abs_error = abs(telemetry.line_error);
@@ -437,7 +649,65 @@ for k = 1:4
 end
 
 summaryTable = repmat(summary.table, rowCount, 1);
-runTable = [runTable, configTable, telemetry, summaryTable];
+runTable = [runTable, configTable, telemetry, odometryTable, summaryTable];
+end
+
+function odometry = estimateMecanumOdometry(timeMs, wheelRpm, intervalValid, geometry)
+% Wheel order is FL, RL, FR, RR. X is forward, Y is left, heading is CCW.
+frontLever = (geometry.wheelbaseMm + geometry.frontTrackMm) / 2;
+rearLever = (geometry.wheelbaseMm + geometry.rearTrackMm) / 2;
+kinematics = [1, -1, -frontLever; ...
+              1,  1, -rearLever; ...
+              1,  1,  frontLever; ...
+              1, -1,  rearLever];
+inverseKinematics = pinv(kinematics);
+sampleCount = numel(timeMs);
+odometry.xMm = zeros(sampleCount, 1);
+odometry.yMm = zeros(sampleCount, 1);
+odometry.headingRad = zeros(sampleCount, 1);
+odometry.intervalValid = logical(intervalValid(:));
+wheelLinearMmPerS = wheelRpm .* (pi * geometry.wheelDiameterMm / 60);
+
+for sample = 1:sampleCount-1
+    dt = (timeMs(sample+1) - timeMs(sample)) / 1000;
+    valid = odometry.intervalValid(sample) && isfinite(dt) && dt > 0 && ...
+        all(all(isfinite(wheelLinearMmPerS(sample:sample+1, :))));
+    odometry.intervalValid(sample) = valid;
+    odometry.xMm(sample+1) = odometry.xMm(sample);
+    odometry.yMm(sample+1) = odometry.yMm(sample);
+    odometry.headingRad(sample+1) = odometry.headingRad(sample);
+    if ~valid
+        continue;
+    end
+
+    meanWheelSpeed = mean(wheelLinearMmPerS(sample:sample+1, :), 1).';
+    bodyVelocity = inverseKinematics * meanWheelSpeed;
+    deltaHeading = bodyVelocity(3) * dt;
+    midpointHeading = odometry.headingRad(sample) + deltaHeading / 2;
+    worldVx = bodyVelocity(1) * cos(midpointHeading) - ...
+        bodyVelocity(2) * sin(midpointHeading);
+    worldVy = bodyVelocity(1) * sin(midpointHeading) + ...
+        bodyVelocity(2) * cos(midpointHeading);
+    odometry.xMm(sample+1) = odometry.xMm(sample) + worldVx * dt;
+    odometry.yMm(sample+1) = odometry.yMm(sample) + worldVy * dt;
+    odometry.headingRad(sample+1) = odometry.headingRad(sample) + deltaHeading;
+end
+if sampleCount > 0
+    odometry.intervalValid(end) = false;
+end
+end
+
+function [plotX, plotY] = breakTrajectoryAtGaps(x, y, intervalValid)
+plotX = x(1);
+plotY = y(1);
+for sample = 1:numel(x)-1
+    if ~intervalValid(sample)
+        plotX(end+1, 1) = NaN; %#ok<AGROW>
+        plotY(end+1, 1) = NaN; %#ok<AGROW>
+    end
+    plotX(end+1, 1) = x(sample+1); %#ok<AGROW>
+    plotY(end+1, 1) = y(sample+1); %#ok<AGROW>
+end
 end
 
 function runId = makeRunId(data, configValues)
@@ -451,10 +721,6 @@ end
 
 function appendHistoryCsv(csvPath, runTable, runId)
 expectedHeader = strjoin(string(runTable.Properties.VariableNames), ",");
-blockPath = [tempname(fileparts(csvPath)) '.csv'];
-blockCleanup = onCleanup(@() deleteIfPresent(blockPath)); %#ok<NASGU>
-writetable(runTable, blockPath);
-
 if isfile(csvPath)
     existingText = string(fileread(csvPath));
     existingLines = splitlines(existingText);
@@ -475,31 +741,19 @@ if isfile(csvPath)
         error("A partial copy of this run already exists in pid_history.csv. Flash data was retained; repair the partial run before retrying.");
     end
 
-    blockId = fopen(blockPath, 'r');
-    if blockId < 0
-        error("Could not reopen temporary CSV block: %s", blockPath);
-    end
-    blockHeader = string(fgetl(blockId));
-    blockRows = fread(blockId, Inf, '*char').';
-    fclose(blockId);
-    if blockHeader ~= expectedHeader
-        error("Temporary CSV header validation failed.");
-    end
-
-    fileId = fopen(csvPath, 'a');
-    if fileId < 0
-        error("Could not append to history CSV: %s", csvPath);
-    end
-    fprintf(fileId, '%s', blockRows);
-    [writeError, writeErrorNumber] = ferror(fileId);
-    closeStatus = fclose(fileId);
-    if ~isempty(writeError) || writeErrorNumber ~= 0 || closeStatus ~= 0
-        error("History CSV append failed; STM32 Flash data was retained: %s", csvPath);
+    try
+        writetable(runTable, csvPath, "WriteMode", "append", "WriteVariableNames", false);
+    catch exception
+        error("Could not append to history CSV; STM32 Flash data was retained. " + ...
+            "Close the CSV if it is open elsewhere and check folder permissions. MATLAB reported: %s", ...
+            exception.message);
     end
 else
-    [moved, message] = movefile(blockPath, csvPath);
-    if ~moved
-        error("Could not create history CSV: %s", message);
+    try
+        writetable(runTable, csvPath);
+    catch exception
+        error("Could not create history CSV; STM32 Flash data was retained. " + ...
+            "Check folder permissions. MATLAB reported: %s", exception.message);
     end
 end
 
@@ -523,7 +777,6 @@ end
 if any(oldNames == "turn_rpm") && ~any(oldNames == "legacy_turn_rpm")
     oldTable.legacy_turn_rpm = oldTable.turn_rpm;
     oldTable.turn_rpm = [];
-    oldNames = string(oldTable.Properties.VariableNames);
 end
 legacyMetricNames = ["line_error_mean", "line_error_sample_mean"; ...
     "line_error_mae", "line_error_sample_mae"; ...
@@ -586,15 +839,15 @@ end
 oldTable = populateLegacyTimeMetrics(oldTable);
 
 oldTable = oldTable(:, cellstr(expectedNames));
-backupPath = [csvPath '.pre_schema_upgrade_' char(datetime("now", ...
-    "Format", "yyyyMMdd_HHmmss_SSS")) '.csv'];
+backupPath = sprintf('%s.pre_schema_upgrade_%s.csv', csvPath, ...
+    char(datetime("now", "Format", "yyyyMMdd_HHmmss_SSS")));
 [copied, copyMessage] = copyfile(csvPath, backupPath);
 if ~copied
     error("Could not back up the old history CSV; it was left unchanged: %s", copyMessage);
 end
 
 tempPath = [tempname(fileparts(csvPath)) '.csv'];
-cleanup = onCleanup(@() deleteIfPresent(tempPath)); %#ok<NASGU>
+cleanup = onCleanup(@() deleteIfPresent(tempPath));
 writetable(oldTable, tempPath);
 upgraded = readtable(tempPath, "TextType", "string");
 if height(upgraded) ~= rowCount || ...
@@ -602,7 +855,7 @@ if height(upgraded) ~= rowCount || ...
         string(strjoin(expectedNames, ","))
     error("History CSV schema verification failed; original and backup were preserved.");
 end
-[moved, moveMessage] = movefile(tempPath, csvPath, "f");
+[moved, moveMessage] = movefile(tempPath, csvPath, 'f');
 if ~moved
     error("Could not install upgraded CSV; original and backup were preserved: %s", moveMessage);
 end

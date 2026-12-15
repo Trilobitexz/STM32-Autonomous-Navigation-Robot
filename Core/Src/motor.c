@@ -32,6 +32,7 @@ static PID_Controller wheel_pid[4];
 static float   target_rpm[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
 static float   current_rpm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 static float   previous_measured_rpm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+static float   wheel_base_kp = 4.0f;
 static uint16_t last_enc[4]   = {0, 0, 0, 0};
 static int32_t  odom_pulse[4] = {0, 0, 0, 0};
 
@@ -170,6 +171,7 @@ static float Wheel_PID_Compute(PID_Controller *pid, float error,
 
 /* ----------------- 四輪轉速 PID 閉迴圈控制 ----------------- */
 void Motor_PID_Init(float kp, float ki, float kd) {
+    wheel_base_kp = kp;
     for (int i = 0; i < 4; i++) {
         // 限制積分項，避免加減速與轉向時累積過多 PWM 輸出。
         PID_Init(&wheel_pid[i], kp * wheel_kp_scale[i],
@@ -181,6 +183,19 @@ void Motor_PID_Init(float kp, float ki, float kd) {
         current_rpm[i] = 0.0f;
         previous_measured_rpm[i] = 0.0f;
     }
+}
+
+void Motor_PID_Set_Base_Kp(float kp) {
+    wheel_base_kp = kp;
+    for (int i = 0; i < 4; i++) {
+        wheel_pid[i].Kp = kp * wheel_kp_scale[i];
+        PID_Reset(&wheel_pid[i]);
+        previous_measured_rpm[i] = current_rpm[i];
+    }
+}
+
+float Motor_PID_Get_Base_Kp(void) {
+    return wheel_base_kp;
 }
 
 void Motor_PID_Get_Gains(uint8_t motor_id, float *kp, float *ki, float *kd,
@@ -242,14 +257,13 @@ void Motor_Update_Speed_PID(float dt) {
         }
 
         float error = target_rpm[i] - current_rpm[i];
-        float pwm_out = Wheel_PID_Compute(&wheel_pid[i], error,
-                                          current_rpm[i], (uint8_t)i, dt);
-
-        if (pwm_out >= 0.0f) {
-            Set_Motor(i + 1, 1, (uint16_t)pwm_out);
-        } else {
-            Set_Motor(i + 1, -1, (uint16_t)(-pwm_out));
-        }
+        float correction = Wheel_PID_Compute(&wheel_pid[i], error,
+                                             current_rpm[i], (uint8_t)i, dt);
+        float direction = (target_rpm[i] >= 0.0f) ? 1.0f : -1.0f;
+        float pwm_magnitude = (float)MOTOR_BASE_PWM + direction * correction;
+        if (pwm_magnitude < 0.0f) pwm_magnitude = 0.0f;
+        else if (pwm_magnitude > 1000.0f) pwm_magnitude = 1000.0f;
+        Set_Motor(i + 1, (int8_t)direction, (uint16_t)pwm_magnitude);
     }
 }
 

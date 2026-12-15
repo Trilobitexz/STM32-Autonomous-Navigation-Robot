@@ -27,8 +27,10 @@
 // 0: 若 sensor.c 內部已反相成「黑線=1、白底=0」，請改為 0
 #define TRACK_BLACK_IS_ZERO      1
 
-// --- 2. 速度與控制週期設定 (保留目前完美的循跡參數) ---
+// --- 2. 速度與控制週期設定 ---
 #define BASE_RPM                 150.0f   // 直行基準轉速
+#define BASE_RPM_MIN             10.0f
+#define BASE_RPM_MAX             250.0f
 #define TURN_90_RPM              65.0f   // 90 度直角原地旋轉轉速
 #define RECOVER_RPM              60.0f   // 衝出線(全白)時的找線旋轉轉速
 #define AVOID_RPM                75.0f   // 避障橫移與前進轉速
@@ -45,7 +47,7 @@
 #define AVOID_STRAFE_MS          700     // 向左橫移閃避時間 (依障礙物寬度調整)
 #define AVOID_PASS_MS            900     // 前進繞過時間 (依障礙物長度調整)
 #define AVOID_RETURN_TIMEOUT_MS  1500    // 向右橫移找回黑線最長時間
-#define TEST_RUN_DURATION_MS     10000U  // 按下 B1 後執行 10 秒
+#define TEST_RUN_DURATION_MS     30000U  // 按下 B1 後執行 30 秒
 #define PID_UPDATE_INTERVAL_MS   20U     // PID 控制週期目標值
 #define TELEMETRY_INTERVAL_MS    100U   // 記錄頻率 10 Hz
 #define TELEMETRY_DISTANCE_MAX_AGE_MS (2U * SONAR_INTERVAL_MS)
@@ -55,7 +57,8 @@
 #define FLASH_LOG_MAGIC         0x5049444CUL
 #define FLASH_LOG_LEGACY_VERSION 1U
 #define FLASH_LOG_CONFIG_VERSION 2U
-#define FLASH_LOG_VERSION       3U
+#define FLASH_LOG_SAMPLE_VERSION 3U
+#define FLASH_LOG_VERSION       4U
 // 設為 1 可暫時使用 Nucleo USB VCP 經 USART2/UART5 橋接 HC-05 AT 指令；平常保持 0。
 #define ENABLE_HC05_AT_BRIDGE     0
 /* USER CODE END PD */
@@ -75,7 +78,7 @@ PID_Controller line_pid;
 float   last_line_error = 0.0f;
 float   last_dist_cm    = 99.0f;
 static uint32_t last_dist_tick = 0U;
-uint8_t car_running     = 0;     // 上電先停車，放開 B1 後按下才開始 10 秒測試
+uint8_t car_running     = 0;     // 上電先停車，放開 B1 後按下才開始 30 秒測試
 
 typedef enum {
     CONTROL_MODE_UNKNOWN = 0U,
@@ -119,6 +122,7 @@ typedef struct {
     uint32_t sample_count;
 } LegacyFlashLogHeader;
 
+// v2/v3 metadata layout; retained so existing Flash records remain readable.
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -140,10 +144,38 @@ typedef struct {
     uint32_t test_duration_ms;
     uint32_t telemetry_interval_ms;
     uint32_t pid_update_interval_ms;
+} LegacyFlashLogHeaderV3;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_count;
+    uint32_t run_started_tick;
+    float base_rpm;
+    float line_kp;
+    float line_ki;
+    float line_kd;
+    float line_integral_limit;
+    float line_output_limit;
+    float wheel_kp[4];
+    float wheel_ki[4];
+    float wheel_kd[4];
+    float wheel_integral_limit;
+    float wheel_output_limit;
+    float wheel_rpm_filter_tau_s;
+    float encoder_ppr;
+    uint32_t test_duration_ms;
+    uint32_t telemetry_interval_ms;
+    uint32_t pid_update_interval_ms;
+    float base_pwm;
+    float motor_kp;
 } FlashLogHeader;
 
 _Static_assert((sizeof(FlashLogHeader) % sizeof(uint32_t)) == 0U,
                "Flash log header must be word aligned");
+_Static_assert(sizeof(FlashLogHeader) ==
+                   (sizeof(LegacyFlashLogHeaderV3) + (2U * sizeof(float))),
+               "Flash v4 header must preserve the v2/v3 metadata prefix");
 _Static_assert((sizeof(RunLogSample) % sizeof(uint32_t)) == 0U,
                "Current Flash sample must be word aligned");
 _Static_assert((sizeof(LegacyRunLogSample) % sizeof(uint32_t)) == 0U,
@@ -238,6 +270,7 @@ static uint8_t Load_Flash_Log(void) {
     if (legacy_header->magic != FLASH_LOG_MAGIC ||
         (legacy_header->version != FLASH_LOG_LEGACY_VERSION &&
          legacy_header->version != FLASH_LOG_CONFIG_VERSION &&
+         legacy_header->version != FLASH_LOG_SAMPLE_VERSION &&
          legacy_header->version != FLASH_LOG_VERSION) ||
         legacy_header->sample_count == 0U ||
         legacy_header->sample_count > TELEMETRY_MAX_SAMPLES) {
@@ -245,8 +278,10 @@ static uint8_t Load_Flash_Log(void) {
     }
 
     size_t header_size = (legacy_header->version == FLASH_LOG_LEGACY_VERSION)
-        ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
-    size_t sample_size = (legacy_header->version == FLASH_LOG_VERSION)
+        ? sizeof(LegacyFlashLogHeader)
+        : (legacy_header->version == FLASH_LOG_VERSION)
+            ? sizeof(FlashLogHeader) : sizeof(LegacyFlashLogHeaderV3);
+    size_t sample_size = (legacy_header->version >= FLASH_LOG_SAMPLE_VERSION)
         ? sizeof(RunLogSample) : sizeof(LegacyRunLogSample);
     if ((header_size + ((size_t)legacy_header->sample_count * sample_size)) >
         FLASH_LOG_SECTOR_BYTES) {
@@ -337,6 +372,8 @@ static void Capture_Run_PID_Config(void) {
     active_run_config.test_duration_ms = TEST_RUN_DURATION_MS;
     active_run_config.telemetry_interval_ms = TELEMETRY_INTERVAL_MS;
     active_run_config.pid_update_interval_ms = PID_UPDATE_INTERVAL_MS;
+    active_run_config.base_pwm = (float)MOTOR_BASE_PWM;
+    active_run_config.motor_kp = Motor_PID_Get_Base_Kp();
 
     for (uint8_t i = 0U; i < 4U; i++) {
         Motor_PID_Get_Gains((uint8_t)(i + 1U),
@@ -497,16 +534,30 @@ static void Dump_Run_Log(void) {
             config_used += (size_t)config_length;
         }
 
-        config_length = snprintf(config_line + config_used,
-                                 sizeof(config_line) - config_used,
-                                 ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu\r\n",
-                                 config->wheel_integral_limit,
-                                 config->wheel_output_limit,
-                                 config->wheel_rpm_filter_tau_s,
-                                 config->encoder_ppr,
-                                 (unsigned long)config->test_duration_ms,
-                                 (unsigned long)config->telemetry_interval_ms,
-                                 (unsigned long)config->pid_update_interval_ms);
+        if (loaded_flash_version >= FLASH_LOG_VERSION) {
+            config_length = snprintf(config_line + config_used,
+                                     sizeof(config_line) - config_used,
+                                     ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu,%.6f,%.6f\r\n",
+                                     config->wheel_integral_limit,
+                                     config->wheel_output_limit,
+                                     config->wheel_rpm_filter_tau_s,
+                                     config->encoder_ppr,
+                                     (unsigned long)config->test_duration_ms,
+                                     (unsigned long)config->telemetry_interval_ms,
+                                     (unsigned long)config->pid_update_interval_ms,
+                                     config->base_pwm, config->motor_kp);
+        } else {
+            config_length = snprintf(config_line + config_used,
+                                     sizeof(config_line) - config_used,
+                                     ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu\r\n",
+                                     config->wheel_integral_limit,
+                                     config->wheel_output_limit,
+                                     config->wheel_rpm_filter_tau_s,
+                                     config->encoder_ppr,
+                                     (unsigned long)config->test_duration_ms,
+                                     (unsigned long)config->telemetry_interval_ms,
+                                     (unsigned long)config->pid_update_interval_ms);
+        }
         if (config_length < 0 ||
             (size_t)config_length >= sizeof(config_line) - config_used) return;
         config_used += (size_t)config_length;
@@ -523,12 +574,14 @@ static void Dump_Run_Log(void) {
     HAL_UART_Transmit(&huart2, (uint8_t *)header, (uint16_t)(sizeof(header) - 1U), HAL_MAX_DELAY);
 
     size_t header_size = (loaded_flash_version == FLASH_LOG_LEGACY_VERSION)
-        ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
+        ? sizeof(LegacyFlashLogHeader)
+        : (loaded_flash_version >= FLASH_LOG_VERSION)
+            ? sizeof(FlashLogHeader) : sizeof(LegacyFlashLogHeaderV3);
     const uint8_t *flash_samples = (const uint8_t *)(FLASH_LOG_BASE_ADDRESS + header_size);
     for (uint16_t i = 0U; i < run_log_count; i++) {
         RunLogSample sample;
         memset(&sample, 0, sizeof(sample));
-        if (loaded_flash_version == FLASH_LOG_VERSION) {
+        if (loaded_flash_version >= FLASH_LOG_SAMPLE_VERSION) {
             memcpy(&sample, flash_samples + ((size_t)i * sizeof(RunLogSample)),
                    sizeof(sample));
         } else {
@@ -588,7 +641,7 @@ static void Poll_UART_Command(void) {
             float value;
             char extra;
             if (sscanf(command + 13U, "%f%c", &value, &extra) != 1 ||
-                !isfinite(value) || value < 10.0f || value > 150.0f) {
+                !isfinite(value) || value < BASE_RPM_MIN || value > BASE_RPM_MAX) {
                 printf("#PID_SET_ERROR,BASE_RANGE_OR_FORMAT\r\n");
             } else if (PID_Settings_May_Change()) {
                 configured_base_rpm = value;
@@ -622,6 +675,17 @@ static void Poll_UART_Command(void) {
                 printf("#PID_SET_OK,WHEEL_BASE,%.6g,%.6g,%.6g\r\n", kp, ki, kd);
             }
         }
+        else if (strncmp(command, "SET_MOTOR_KP,", 13U) == 0) {
+            float kp;
+            char extra;
+            if (sscanf(command + 13U, "%f%c", &kp, &extra) != 1 ||
+                !isfinite(kp) || kp < 0.0f || kp > 40.0f) {
+                printf("#PID_SET_ERROR,MOTOR_KP_RANGE_OR_FORMAT\r\n");
+            } else if (PID_Settings_May_Change()) {
+                Motor_PID_Set_Base_Kp(kp);
+                printf("#PID_SET_OK,MOTOR_KP,%.6g\r\n", Motor_PID_Get_Base_Kp());
+            }
+        }
         used = 0U;
         return;
     }
@@ -642,8 +706,9 @@ static uint8_t PID_Settings_May_Change(void) {
 }
 
 static void Print_PID_Settings(void) {
-    printf("#LIVE_CONFIG,BASE_RPM,%.6g,LINE_PID,%.6g,%.6g,%.6g\r\n",
-           configured_base_rpm, line_pid.Kp, line_pid.Ki, line_pid.Kd);
+    printf("#LIVE_CONFIG,BASE_RPM,%.6g,BASE_PWM,%u,MOTOR_KP,%.6g,LINE_PID,%.6g,%.6g,%.6g\r\n",
+           configured_base_rpm, (unsigned int)MOTOR_BASE_PWM,
+           Motor_PID_Get_Base_Kp(), line_pid.Kp, line_pid.Ki, line_pid.Kd);
     static const char *wheel_names[4] = {"FL", "RL", "FR", "RR"};
     for (uint8_t i = 0U; i < 4U; i++) {
         float kp, ki, kd;
@@ -951,7 +1016,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-      // 0. MATLAB 停車後送 DUMP；B1 開始 10 秒測試，運行中再按可提早急停。
+      // 0. MATLAB 停車後送 DUMP；B1 開始 30 秒測試，運行中再按可提早急停。
       Poll_UART_Command();
       if (car_running && Run_Time_Expired()) continue;
 
