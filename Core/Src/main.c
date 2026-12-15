@@ -14,6 +14,8 @@
 /* USER CODE BEGIN Includes */
 #include "motor.h"
 #include "sensor.h"
+#include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 /* USER CODE END Includes */
@@ -52,7 +54,8 @@
 #define FLASH_LOG_SECTOR_BYTES  0x00020000UL  // Sector 7: 128 KB
 #define FLASH_LOG_MAGIC         0x5049444CUL
 #define FLASH_LOG_LEGACY_VERSION 1U
-#define FLASH_LOG_VERSION       2U
+#define FLASH_LOG_CONFIG_VERSION 2U
+#define FLASH_LOG_VERSION       3U
 // 設為 1 可暫時使用 Nucleo USB VCP 經 USART2/UART5 橋接 HC-05 AT 指令；平常保持 0。
 #define ENABLE_HC05_AT_BRIDGE     0
 /* USER CODE END PD */
@@ -74,6 +77,32 @@ float   last_dist_cm    = 99.0f;
 static uint32_t last_dist_tick = 0U;
 uint8_t car_running     = 0;     // 上電先停車，放開 B1 後按下才開始 10 秒測試
 
+typedef enum {
+    CONTROL_MODE_UNKNOWN = 0U,
+    CONTROL_MODE_LINE_PID = 1U,
+    CONTROL_MODE_LINE_RECOVERY = 2U,
+    CONTROL_MODE_TURN_NUDGE = 3U,
+    CONTROL_MODE_TURN_90 = 4U,
+    CONTROL_MODE_AVOID_BRAKE = 5U,
+    CONTROL_MODE_AVOID_STRAFE = 6U,
+    CONTROL_MODE_AVOID_PASS = 7U,
+    CONTROL_MODE_AVOID_RETURN = 8U
+} ControlMode;
+
+typedef struct {
+    uint32_t t_ms;
+    float dist_cm;
+    uint8_t track_bits;
+    uint8_t control_mode;
+    uint16_t reserved;
+    float line_error;
+    float line_pid_output;
+    float turn_command_rpm;
+    float target_rpm[4];
+    float measured_rpm[4];
+} RunLogSample;
+
+// v1/v2 Flash sample layout. Keep this definition stable for old logs.
 typedef struct {
     uint32_t t_ms;
     float dist_cm;
@@ -82,7 +111,7 @@ typedef struct {
     float turn_rpm;
     float target_rpm[4];
     float measured_rpm[4];
-} RunLogSample;
+} LegacyRunLogSample;
 
 typedef struct {
     uint32_t magic;
@@ -115,6 +144,10 @@ typedef struct {
 
 _Static_assert((sizeof(FlashLogHeader) % sizeof(uint32_t)) == 0U,
                "Flash log header must be word aligned");
+_Static_assert((sizeof(RunLogSample) % sizeof(uint32_t)) == 0U,
+               "Current Flash sample must be word aligned");
+_Static_assert((sizeof(LegacyRunLogSample) % sizeof(uint32_t)) == 0U,
+               "Legacy Flash sample must be word aligned");
 
 static RunLogSample run_log[TELEMETRY_MAX_SAMPLES];
 static FlashLogHeader active_run_config;
@@ -123,8 +156,13 @@ static uint8_t run_log_ready = 0U;
 static uint32_t loaded_flash_version = 0U;
 static uint32_t run_started_tick = 0U;
 static uint32_t run_last_sample_tick = 0U;
-static float telemetry_turn_rpm = 0.0f;
+static float configured_base_rpm = BASE_RPM;
+static float telemetry_line_pid_output = 0.0f;
+static float telemetry_turn_command_rpm = 0.0f;
+static uint8_t telemetry_control_mode = CONTROL_MODE_UNKNOWN;
 static uint8_t Get_Normalized_Track(void);
+static uint8_t PID_Settings_May_Change(void);
+static void Print_PID_Settings(void);
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -199,6 +237,7 @@ static uint8_t Load_Flash_Log(void) {
         (const LegacyFlashLogHeader *)FLASH_LOG_BASE_ADDRESS;
     if (legacy_header->magic != FLASH_LOG_MAGIC ||
         (legacy_header->version != FLASH_LOG_LEGACY_VERSION &&
+         legacy_header->version != FLASH_LOG_CONFIG_VERSION &&
          legacy_header->version != FLASH_LOG_VERSION) ||
         legacy_header->sample_count == 0U ||
         legacy_header->sample_count > TELEMETRY_MAX_SAMPLES) {
@@ -207,7 +246,9 @@ static uint8_t Load_Flash_Log(void) {
 
     size_t header_size = (legacy_header->version == FLASH_LOG_LEGACY_VERSION)
         ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
-    if ((header_size + ((size_t)legacy_header->sample_count * sizeof(RunLogSample))) >
+    size_t sample_size = (legacy_header->version == FLASH_LOG_VERSION)
+        ? sizeof(RunLogSample) : sizeof(LegacyRunLogSample);
+    if ((header_size + ((size_t)legacy_header->sample_count * sample_size)) >
         FLASH_LOG_SECTOR_BYTES) {
         return 0U;
     }
@@ -283,7 +324,7 @@ static void Capture_Run_PID_Config(void) {
     active_run_config.magic = FLASH_LOG_MAGIC;
     active_run_config.version = FLASH_LOG_VERSION;
     active_run_config.run_started_tick = run_started_tick;
-    active_run_config.base_rpm = BASE_RPM;
+    active_run_config.base_rpm = configured_base_rpm;
     active_run_config.line_kp = line_pid.Kp;
     active_run_config.line_ki = line_pid.Ki;
     active_run_config.line_kd = line_pid.Kd;
@@ -362,12 +403,15 @@ static int Format_PID_Telemetry(char *row, size_t capacity,
 
     used = Append_Csv_Fixed2(row, capacity, used, sample->dist_cm);
     if (used >= capacity) return -1;
-    written = snprintf(row + used, capacity - used, ",%u", (unsigned int)sample->track_bits);
+    written = snprintf(row + used, capacity - used, ",%u,%u",
+                       (unsigned int)sample->track_bits,
+                       (unsigned int)sample->control_mode);
     if (written < 0 || (size_t)written >= capacity - used) return -1;
     used += (size_t)written;
 
     const float values[] = {
-        sample->line_error, sample->turn_rpm,
+        sample->line_error, sample->line_pid_output,
+        sample->turn_command_rpm,
         sample->target_rpm[0], sample->measured_rpm[0],
         sample->target_rpm[1], sample->measured_rpm[1],
         sample->target_rpm[2], sample->measured_rpm[2],
@@ -392,12 +436,15 @@ static void Capture_Run_Telemetry(void) {
     run_last_sample_tick = now;
     RunLogSample *sample = &run_log[run_log_count++];
     sample->track_bits = Get_Normalized_Track();
+    sample->control_mode = telemetry_control_mode;
+    sample->reserved = 0U;
     float sample_last_error = last_line_error;
     sample->line_error = Get_Line_Error(sample->track_bits, &sample_last_error);
     sample->t_ms = now - run_started_tick;
     sample->dist_cm = ((now - last_dist_tick) <= TELEMETRY_DISTANCE_MAX_AGE_MS)
         ? last_dist_cm : 999.0f;
-    sample->turn_rpm = telemetry_turn_rpm;
+    sample->line_pid_output = telemetry_line_pid_output;
+    sample->turn_command_rpm = telemetry_turn_command_rpm;
     for (uint8_t i = 0U; i < 4U; i++) {
         sample->target_rpm[i] = Motor_Get_Target_RPM((uint8_t)(i + 1U));
         sample->measured_rpm[i] = Motor_Get_Wheel_RPM((uint8_t)(i + 1U));
@@ -411,7 +458,8 @@ static void Update_Motors_And_Log(float dt) {
 
 static void Dump_Run_Log(void) {
     static const char header[] =
-        "t_ms,dist_cm,track_bits,line_error,turn_rpm,fl_target_rpm,fl_rpm,"
+        "t_ms,dist_cm,track_bits,control_mode,line_error,line_pid_output,turn_command_rpm,"
+        "fl_target_rpm,fl_rpm,"
         "rl_target_rpm,rl_rpm,fr_target_rpm,fr_rpm,rr_target_rpm,rr_rpm\r\n";
     char line[32];
     int n;
@@ -423,11 +471,12 @@ static void Dump_Run_Log(void) {
         return;
     }
 
-    if (loaded_flash_version == FLASH_LOG_VERSION) {
+    if (loaded_flash_version >= FLASH_LOG_CONFIG_VERSION) {
         const FlashLogHeader *config = Get_Flash_Log_Header();
         char config_line[384];
         int config_length = snprintf(config_line, sizeof(config_line),
-            "#CONFIG,2,%lu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",
+            "#CONFIG,%lu,%lu,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f",
+            (unsigned long)config->version,
             (unsigned long)config->run_started_tick,
             config->base_rpm,
             config->line_kp, config->line_ki, config->line_kd,
@@ -475,11 +524,29 @@ static void Dump_Run_Log(void) {
 
     size_t header_size = (loaded_flash_version == FLASH_LOG_LEGACY_VERSION)
         ? sizeof(LegacyFlashLogHeader) : sizeof(FlashLogHeader);
-    const RunLogSample *flash_samples =
-        (const RunLogSample *)(FLASH_LOG_BASE_ADDRESS + header_size);
+    const uint8_t *flash_samples = (const uint8_t *)(FLASH_LOG_BASE_ADDRESS + header_size);
     for (uint16_t i = 0U; i < run_log_count; i++) {
+        RunLogSample sample;
+        memset(&sample, 0, sizeof(sample));
+        if (loaded_flash_version == FLASH_LOG_VERSION) {
+            memcpy(&sample, flash_samples + ((size_t)i * sizeof(RunLogSample)),
+                   sizeof(sample));
+        } else {
+            LegacyRunLogSample legacy;
+            memcpy(&legacy, flash_samples + ((size_t)i * sizeof(LegacyRunLogSample)),
+                   sizeof(legacy));
+            sample.t_ms = legacy.t_ms;
+            sample.dist_cm = legacy.dist_cm;
+            sample.track_bits = legacy.track_bits;
+            sample.control_mode = CONTROL_MODE_UNKNOWN;
+            sample.line_error = legacy.line_error;
+            sample.line_pid_output = 0.0f;
+            sample.turn_command_rpm = legacy.turn_rpm;
+            memcpy(sample.target_rpm, legacy.target_rpm, sizeof(sample.target_rpm));
+            memcpy(sample.measured_rpm, legacy.measured_rpm, sizeof(sample.measured_rpm));
+        }
         char row[160];
-        int row_length = Format_PID_Telemetry(row, sizeof(row), &flash_samples[i]);
+        int row_length = Format_PID_Telemetry(row, sizeof(row), &sample);
         if (row_length > 0) {
             HAL_UART_Transmit(&huart2, (uint8_t *)row, (uint16_t)row_length, HAL_MAX_DELAY);
         }
@@ -506,7 +573,7 @@ static void Acknowledge_Run_Log(void) {
 }
 
 static void Poll_UART_Command(void) {
-    static char command[16];
+    static char command[96];
     static uint8_t used = 0U;
     uint8_t byte;
 
@@ -516,11 +583,73 @@ static void Poll_UART_Command(void) {
         command[used] = '\0';
         if (strcmp(command, "DUMP") == 0) Dump_Run_Log();
         else if (strcmp(command, "ACK") == 0) Acknowledge_Run_Log();
+        else if (strcmp(command, "GET_PID") == 0) Print_PID_Settings();
+        else if (strncmp(command, "SET_BASE_RPM,", 13U) == 0) {
+            float value;
+            char extra;
+            if (sscanf(command + 13U, "%f%c", &value, &extra) != 1 ||
+                !isfinite(value) || value < 10.0f || value > 150.0f) {
+                printf("#PID_SET_ERROR,BASE_RANGE_OR_FORMAT\r\n");
+            } else if (PID_Settings_May_Change()) {
+                configured_base_rpm = value;
+                printf("#PID_SET_OK,BASE_RPM,%.2f\r\n", configured_base_rpm);
+            }
+        }
+        else if (strncmp(command, "SET_LINE_PID,", 13U) == 0) {
+            float kp, ki, kd;
+            char extra;
+            if (sscanf(command + 13U, "%f,%f,%f%c", &kp, &ki, &kd, &extra) != 3 ||
+                !isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+                kp < 0.0f || kp > 200.0f || ki < 0.0f || ki > 20.0f ||
+                kd < 0.0f || kd > 20.0f) {
+                printf("#PID_SET_ERROR,LINE_RANGE_OR_FORMAT\r\n");
+            } else if (PID_Settings_May_Change()) {
+                PID_Init(&line_pid, kp, ki, kd, line_pid.integral_limit,
+                         line_pid.output_limit);
+                printf("#PID_SET_OK,LINE,%.6g,%.6g,%.6g\r\n", kp, ki, kd);
+            }
+        }
+        else if (strncmp(command, "SET_WHEEL_PID,", 14U) == 0) {
+            float kp, ki, kd;
+            char extra;
+            if (sscanf(command + 14U, "%f,%f,%f%c", &kp, &ki, &kd, &extra) != 3 ||
+                !isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+                kp < 0.0f || kp > 40.0f || ki < 0.0f || ki > 65.0f ||
+                kd < 0.0f || kd > 2.0f) {
+                printf("#PID_SET_ERROR,WHEEL_RANGE_OR_FORMAT\r\n");
+            } else if (PID_Settings_May_Change()) {
+                Motor_PID_Init(kp, ki, kd);
+                printf("#PID_SET_OK,WHEEL_BASE,%.6g,%.6g,%.6g\r\n", kp, ki, kd);
+            }
+        }
         used = 0U;
         return;
     }
     if (used < (sizeof(command) - 1U)) command[used++] = (char)byte;
     else used = 0U;
+}
+
+static uint8_t PID_Settings_May_Change(void) {
+    if (car_running) {
+        printf("#PID_SET_ERROR,RUNNING\r\n");
+        return 0U;
+    }
+    if (run_log_ready) {
+        printf("#PID_SET_ERROR,LOG_PENDING\r\n");
+        return 0U;
+    }
+    return 1U;
+}
+
+static void Print_PID_Settings(void) {
+    printf("#LIVE_CONFIG,BASE_RPM,%.6g,LINE_PID,%.6g,%.6g,%.6g\r\n",
+           configured_base_rpm, line_pid.Kp, line_pid.Ki, line_pid.Kd);
+    static const char *wheel_names[4] = {"FL", "RL", "FR", "RR"};
+    for (uint8_t i = 0U; i < 4U; i++) {
+        float kp, ki, kd;
+        Motor_PID_Get_Gains((uint8_t)(i + 1U), &kp, &ki, &kd, NULL, NULL);
+        printf("#LIVE_WHEEL,%s,%.6g,%.6g,%.6g\r\n", wheel_names[i], kp, ki, kd);
+    }
 }
 
 #if ENABLE_HC05_AT_BRIDGE
@@ -652,10 +781,12 @@ static uint8_t Run_PID_Delay(uint32_t duration_ms) {
 
 // 90 度直角專用轉彎函式 (dir: -1 = 左轉 90 度, +1 = 右轉 90 度)
 static void Turn_90_Degree(int8_t dir) {
-    telemetry_turn_rpm = 0.0f;
+    telemetry_control_mode = CONTROL_MODE_TURN_NUDGE;
+    telemetry_line_pid_output = 0.0f;
+    telemetry_turn_command_rpm = 0.0f;
     // 1. 先微微前進，讓輪子中心更靠近直角轉折點
     if (TURN_90_NUDGE_MS > 0) {
-        float nudge_rpm = BASE_RPM * 0.7f;
+        float nudge_rpm = configured_base_rpm * 0.7f;
         Car_Set_Target_RPM(nudge_rpm, nudge_rpm, nudge_rpm, nudge_rpm);
         if (!Run_PID_Delay(TURN_90_NUDGE_MS)) return;
     }
@@ -666,6 +797,8 @@ static void Turn_90_Degree(int8_t dir) {
     } else {
         Car_Set_Target_RPM(TURN_90_RPM, TURN_90_RPM, -TURN_90_RPM, -TURN_90_RPM);
     }
+    telemetry_control_mode = CONTROL_MODE_TURN_90;
+    telemetry_turn_command_rpm = (dir < 0) ? -TURN_90_RPM : TURN_90_RPM;
 
     uint32_t t_start = HAL_GetTick();
     uint32_t last_tick = t_start;
@@ -682,7 +815,6 @@ static void Turn_90_Degree(int8_t dir) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
-            telemetry_turn_rpm = (dir < 0) ? -TURN_90_RPM : TURN_90_RPM;
             Update_Motors_And_Log(actual_dt);
 
             if ((now - t_start) > TURN_90_BLIND_MS) {
@@ -702,21 +834,26 @@ static void Turn_90_Degree(int8_t dir) {
 #if ENABLE_ULTRASONIC_AVOID
 // 麥克納姆輪橫移避障流程 (支援藍色按鈕隨時中斷)
 static void Obstacle_Avoidance_Routine(void) {
-    telemetry_turn_rpm = 0.0f;
+    telemetry_line_pid_output = 0.0f;
+    telemetry_turn_command_rpm = 0.0f;
+    telemetry_control_mode = CONTROL_MODE_AVOID_BRAKE;
     Car_Stop();
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     Motor_PID_Reset();
     if (!Run_PID_Delay(200)) return;
 
     // 1. 向左橫移閃避 (FL:-, RL:+, FR:+, RR:-)
+    telemetry_control_mode = CONTROL_MODE_AVOID_STRAFE;
     Car_Set_Target_RPM(-AVOID_RPM, AVOID_RPM, AVOID_RPM, -AVOID_RPM);
     if (!Run_PID_Delay(AVOID_STRAFE_MS)) return;
 
     // 2. 前進繞過障礙物
+    telemetry_control_mode = CONTROL_MODE_AVOID_PASS;
     Car_Set_Target_RPM(AVOID_RPM, AVOID_RPM, AVOID_RPM, AVOID_RPM);
     if (!Run_PID_Delay(AVOID_PASS_MS)) return;
 
     // 3. 向右橫移直到重新壓到黑線 (FL:+, RL:-, FR:-, RR:+)
+    telemetry_control_mode = CONTROL_MODE_AVOID_RETURN;
     Car_Set_Target_RPM(AVOID_RPM, -AVOID_RPM, -AVOID_RPM, AVOID_RPM);
     uint32_t t_start = HAL_GetTick();
     uint32_t last_tick = t_start;
@@ -741,6 +878,7 @@ static void Obstacle_Avoidance_Routine(void) {
     Car_Stop();
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     Motor_PID_Reset();
+    telemetry_control_mode = CONTROL_MODE_AVOID_BRAKE;
     if (!Run_PID_Delay(100)) return;
 
     PID_Reset(&line_pid);
@@ -797,7 +935,7 @@ int main(void)
       run_log_ready = 1U;
   }
 
-  // 4. 初始化外環循跡 PID (輸出上限 > BASE_RPM，允許急彎內側輪反轉)
+  // 4. 初始化外環循跡 PID (輸出限幅允許急彎內側輪反轉)
   PID_Init(&line_pid, 40.0f, 0.5f, 1.0f, 20.0f, 120.0f);
 
   uint32_t last_pid_tick = HAL_GetTick();
@@ -833,7 +971,9 @@ int main(void)
               Capture_Run_PID_Config();
               run_last_sample_tick = run_started_tick;
               last_pid_tick = run_started_tick;
-              telemetry_turn_rpm = 0.0f;
+              telemetry_control_mode = CONTROL_MODE_UNKNOWN;
+              telemetry_line_pid_output = 0.0f;
+              telemetry_turn_command_rpm = 0.0f;
               PID_Reset(&line_pid);
               Motor_PID_Reset();
 #if ENABLE_ULTRASONIC_AVOID
@@ -894,27 +1034,33 @@ int main(void)
 
           // A. 攔截左 90 度直角：11100 (0x1C) 或 11110 (0x1E)
           if (trk == 0x1C || trk == 0x1E) {
-              telemetry_turn_rpm = 0.0f;
+              telemetry_control_mode = CONTROL_MODE_TURN_NUDGE;
+              telemetry_line_pid_output = 0.0f;
               Turn_90_Degree(-1);
               last_pid_tick = HAL_GetTick();
               continue;
           }
           // B. 攔截右 90 度直角：00111 (0x07) 或 01111 (0x0F)
           else if (trk == 0x07 || trk == 0x0F) {
-              telemetry_turn_rpm = 0.0f;
+              telemetry_control_mode = CONTROL_MODE_TURN_NUDGE;
+              telemetry_line_pid_output = 0.0f;
               Turn_90_Degree(1);
               last_pid_tick = HAL_GetTick();
               continue;
           }
           // C. 衝出黑線 (全白 00000)：依衝出前最後誤差方向原地找回黑線
           else if (trk == 0x00) {
-              telemetry_turn_rpm = 0.0f;
+              telemetry_control_mode = CONTROL_MODE_LINE_RECOVERY;
+              telemetry_line_pid_output = 0.0f;
               if (last_line_error < 0.0f) {
+                  telemetry_turn_command_rpm = -RECOVER_RPM;
                   Car_Set_Target_RPM(-RECOVER_RPM, -RECOVER_RPM, RECOVER_RPM, RECOVER_RPM);
               } else if (last_line_error > 0.0f) {
+                  telemetry_turn_command_rpm = RECOVER_RPM;
                   Car_Set_Target_RPM(RECOVER_RPM, RECOVER_RPM, -RECOVER_RPM, -RECOVER_RPM);
               } else {
-                  float slow = BASE_RPM * 0.6f;
+                  telemetry_turn_command_rpm = 0.0f;
+                  float slow = configured_base_rpm * 0.6f;
                   Car_Set_Target_RPM(slow, slow, slow, slow);
               }
               Update_Motors_And_Log(actual_dt);
@@ -924,10 +1070,12 @@ int main(void)
           // D. 一般直線與緩彎：串級 PID 控制
           float error = Get_Line_Error(trk, &last_line_error);
           float turn_rpm = PID_Compute(&line_pid, error, actual_dt);
-          telemetry_turn_rpm = turn_rpm;
+          telemetry_control_mode = CONTROL_MODE_LINE_PID;
+          telemetry_line_pid_output = turn_rpm;
+          telemetry_turn_command_rpm = turn_rpm;
 
-          float left_target  = BASE_RPM + turn_rpm;
-          float right_target = BASE_RPM - turn_rpm;
+          float left_target  = configured_base_rpm + turn_rpm;
+          float right_target = configured_base_rpm - turn_rpm;
 
           Car_Set_Target_RPM(left_target, left_target, right_target, right_target);
           Update_Motors_And_Log(actual_dt);
