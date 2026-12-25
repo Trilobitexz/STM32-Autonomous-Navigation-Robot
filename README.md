@@ -7,7 +7,7 @@
 ## ✨ 核心功能特色 (Key Features)
 
 * **雙環串級 PID 控制架構 (Cascaded PID @ 50Hz)**：
-  * **外環（循跡 PID）**：將 5 路紅外線狀態轉換為連續偏移誤差（$-2.5 \sim +2.5$），支援脫線方向記憶搜尋，輸出左右輪目標差速（RPM）。一般循跡時輸出會記為 `line_pid_output`；轉彎、脫線恢復及避障則另以控制模式和 `turn_command_rpm` 表示。
+  * **外環（循跡 PID）**：將 5 路紅外線狀態轉換為連續偏移誤差（$-2.5 \sim +2.5$），支援脫線方向記憶搜尋，輸出左右輪目標差速（RPM）。D 項對誤差微分後使用一階指數低通濾波，時間常數固定為 40 ms；P、I 項及內環輪速 PID 不受這次修改影響。第一筆誤差只初始化微分狀態，避免從零值產生微分突波。一般循跡時輸出會記為 `line_pid_output`；轉彎、脫線恢復及避障則另以控制模式和 `turn_command_rpm` 表示。
   * **內環（四輪轉速 PID）**：四顆輪子各自獨立閉迴圈控制，搭配積分抗飽和；微分作用於濾波後的實際 RPM，降低目標變化時的微分突波。
   * **動態時間基準補償 (`actual_dt`)**：於超音波測距後重新擷取 `HAL_GetTick()` 計算真實時間差，消除阻塞測距造成的轉速鋸齒雜訊。
 * **超音波觸發的麥克納姆輪繞行避障**：
@@ -104,7 +104,7 @@ flowchart TB
     Drivers --> Motors[四顆麥克納姆輪馬達]
 ```
 
-五路循跡感測器的 GPIO 狀態由 `sensor.c` 轉成線位置誤差，正常範圍約為 `-2` 至 `+2`；全白時使用最後循跡方向進行搜尋。外環輸出左右輪差速 RPM。直角轉彎、脫線恢復和避障會切換到特殊動作流程，直接提供四輪目標 RPM。四輪速度內環分別控制 FL、RL、FR、RR。每輪輸出以固定前饋 PWM `200/1000`（20%）為基準，再加上該輪 RPM PID 修正，最後限制在 `0–1000`；所以固定的是 PWM 基準，實際輸出會隨速度誤差調整。MATLAB 可在匯出一趟資料後輸入下一趟 motor Kp（`0–40`）；韌體更新四輪 PID 的 Kp，Ki/Kd 維持原值，新值從下一次 B1 測試開始生效。
+五路循跡感測器的 GPIO 狀態由 `sensor.c` 轉成線位置誤差，正常範圍約為 `-2` 至 `+2`；全白時使用最後循跡方向進行搜尋。外環輸出左右輪差速 RPM。直角轉彎、脫線恢復和避障會切換到特殊動作流程，直接提供四輪目標 RPM。四輪速度內環分別控制 FL、RL、FR、RR。每輪輸出以固定前饋 PWM `200/1000`（20%）為基準，再加上該輪 RPM PID 修正，最後限制在 `0–1000`；所以固定的是 PWM 基準，實際輸出會隨速度誤差調整。MATLAB 在匯出一趟資料後可輸入下一趟輪速 PID Kp/Ki/Kd 和基準 RPM；韌體從下一次 B1 測試開始套用新值。
 
 #### 編碼器回授與 Flash 記錄
 
@@ -119,11 +119,11 @@ flowchart TB
     Log -->|停車後寫入| Flash[STM32 內部 Flash<br/>Sector 7]
 ```
 
-編碼器 A/B 相脈波由硬體 Encoder Timer 計數，韌體以計數差換算實際 RPM，並累積輪軸里程；實際 RPM 回授給每顆輪子的速度 PID。遙測以 100 ms 為名目取樣週期，記錄循跡狀態、距離、四輪目標和實際 RPM，Flash 設定也保存 PWM 前饋值與當趟 motor Kp。控制流程阻塞時，樣本間隔可能變長，請以資料列的 `t_ms` 判讀實際時間。測試進行中先保存在 RAM，停車後才寫入 Flash Sector 7；里程目前是編碼器累積計數能力，避障的橫移和前進階段仍依設定時間執行。
+編碼器 A/B 相脈波由硬體 Encoder Timer 計數，韌體以計數差換算實際 RPM，並累積輪軸里程；實際 RPM 回授給每顆輪子的速度 PID。循跡外環的 D 項使用一階指數低通，`LINE_D_FILTER_TAU_S=0.04 s`，係數依實際控制週期計算；控制週期為 20 ms 時，單次更新權重約為 0.393。遙測以 100 ms 為名目取樣週期，記錄循跡狀態、距離、四輪目標和實際 RPM；Flash v5 設定保存 D 濾波時間常數、PWM 前饋值與當趟 motor Kp。控制流程阻塞時，樣本間隔可能變長，請以資料列的 `t_ms` 判讀實際時間。測試進行中先保存在 RAM，停車後才寫入 Flash Sector 7；里程目前是編碼器累積計數能力，避障的橫移和前進階段仍依設定時間執行。
 
 #### UART 遙測下載與匯出 ACK
 
-USART2 使用 `PA2` TX、`PA3` RX，設定為 `115200 bps, 8-N-1`，經 Nucleo ST-Link USB Virtual COM Port 與 MATLAB 通訊。韌體以文字列傳送設定和遙測資料，MATLAB 工作區提供 `pidTelemetry`，輸出三張 PNG 與 `pid_history.csv`。三張 PNG 和 CSV 都成功驗證後，MATLAB 自動送出 `ACK`；收到 `#ACK_OK` 後會詢問下一趟 motor Kp，輸入 `0–40` 後由 MATLAB 傳送 `SET_MOTOR_KP`，按 Enter 則保留目前值。固定前饋 PWM 為 200/1000（20%），motor Kp 只影響速度 PID 修正量。
+USART2 使用 `PA2` TX、`PA3` RX，設定為 `115200 bps, 8-N-1`，經 Nucleo ST-Link USB Virtual COM Port 與 MATLAB 通訊。韌體以文字列傳送設定和遙測資料，MATLAB 工作區提供 `pidTelemetry`，輸出三張 PNG 與 `pid_history.csv`。三張 PNG 和 CSV 都成功驗證後，MATLAB 自動送出 `ACK`；收到 `#ACK_OK` 後會先用 `GET_PID` 讀取目前設定，再逐項詢問下一趟輪速 PID Kp、Ki、Kd 與基準 RPM。輸入新值後，MATLAB 透過 `SET_WHEEL_PID` 和 `SET_BASE_RPM` 套用並再次讀回確認；按 Enter 可保留各項原值。固定前饋 PWM 為 200/1000（20%），RPM 是循跡外環使用的直行基準，轉向命令會在此基準上增加／減少左右輪目標。
 
 ```mermaid
 flowchart TB
@@ -138,11 +138,11 @@ flowchart TB
     VCP --> UART --> Parser
     Parser -->|收到 ACK 後清除記錄| Flash
     MATLAB -->|逐筆樣本、PID 設定與摘要| Archive[pid_history.csv]
-    MATLAB -->|匯出後選擇下一趟 motor Kp| VCP
+    MATLAB -->|匯出後設定下一趟 Kp/Ki/Kd/RPM| VCP
     Parser -->|#PID_SET_OK 確認| MATLAB
 ```
 
-MATLAB 先送 `DUMP`，韌體依序回傳 `#CONFIG` 設定列、`#DUMP_BEGIN,<sample_count>` 樣本數、遙測欄位標頭、逐筆資料列與 `#DUMP_END`。資料列包含循跡誤差、距離、感測器位元、控制模式、外環 PID 輸出、轉向命令，以及 FL、RL、FR、RR 的目標與實際 RPM。Flash v4 增加固定 PWM 前饋值和 motor Kp；韌體仍相容讀取 v1、v2、v3 記錄，舊版本設定沒有 PWM 前饋與 motor Kp 欄位時會以未知值匯出。舊樣本的控制模式和外環 PID 輸出無法還原，匯出時會標示為未知。MATLAB 以四輪實際 RPM、輪徑和底盤尺寸估算相對軌跡，與循跡圖、四輪轉速圖一起輸出三張 300 DPI PNG，再將逐樣本資料及摘要追加到 `pid_history.csv`；只有三張圖和 CSV 都確認成功才自動送 `ACK`。韌體清除記錄成功後回覆 `#ACK_OK`。匯出或 CSV 追加失敗時不會送 ACK，Flash 記錄保留以便重試。收到 `#ACK_OK` 後，MATLAB 會詢問下一趟 motor Kp；輸入 `0–40` 會以 `SET_MOTOR_KP` 即時套用，按 Enter 則沿用目前值。設定成功後請將車放回測試起點，再按 B1 啟動下一趟。
+MATLAB 先送 `DUMP`，韌體依序回傳 `#CONFIG` 設定列、`#DUMP_BEGIN,<sample_count>` 樣本數、遙測欄位標頭、逐筆資料列與 `#DUMP_END`。資料列包含循跡誤差、距離、感測器位元、控制模式、外環 PID 輸出、轉向命令，以及 FL、RL、FR、RR 的目標與實際 RPM。Flash v4 增加固定 PWM 前饋值和 motor Kp；Flash v5 再增加循跡 D 項濾波時間常數。新版仍相容讀取 v1–v4 記錄；舊版本沒有 D 濾波欄位時，MATLAB 會將該欄標為未知。舊樣本的控制模式和外環 PID 輸出無法還原，匯出時會標示為未知。MATLAB 輸出的循跡圖會畫出外環 PID 輸出和轉向 RPM 命令，四輪速度圖會畫出四輪目標 RPM 與實際 RPM；圖表標題包含當趟 PID 參數、RPM 基準和 D 濾波時間常數。軌跡圖則由四輪實際 RPM 估算，三張圖均輸出為 300 DPI PNG，另將逐樣本資料及摘要追加到 `pid_history.csv`；只有三張 PNG 和 CSV 都確認成功才自動送 `ACK`。韌體清除記錄成功後回覆 `#ACK_OK`。匯出或 CSV 追加失敗時不會送 ACK，Flash 記錄保留以便重試。收到 `#ACK_OK` 後，MATLAB 會透過 `GET_PID` 讀取目前設定，並詢問下一趟輪速 Kp/Ki/Kd 與基準 RPM；新值由 UART 套用、讀回驗證，按 Enter 則保留該項目前值。若 `DUMP` 回覆 `#DUMP_ERROR,NO_DATA`（沒有待匯出的記錄），MATLAB 會略過作圖與 ACK，直接讀取目前設定並提供下一趟調參。設定成功後請將車放回測試起點，再按 B1 啟動下一趟。
 
 #### 供電與共同接地
 
@@ -246,13 +246,13 @@ MATLAB 第三張圖會由四輪實際 RPM 解算車體前向速度、橫向速�
 
 | 命令 | 範例 | 有效範圍／用途 |
 | :--- | :--- | :--- |
-| `GET_PID` | `GET_PID` | 回傳基準 RPM、固定 PWM 200、motor Kp、外環增益及四輪有效增益 |
-| `SET_MOTOR_KP,<kp>` | `SET_MOTOR_KP,4` | 更新四輪共用 motor Kp `0–40`；Ki/Kd 保持現值 |
+| `GET_PID` | `GET_PID` | 回傳基準 RPM、固定 PWM 200、motor Kp、外環增益、外環 D 濾波時間常數及四輪有效增益 |
+| `SET_WHEEL_PID,<kp>,<ki>,<kd>` | `SET_WHEEL_PID,4,6.5,0.02` | 設定四輪共用基準增益，再套用既有輪別倍率；Kp `0–40`、Ki `0–65`、Kd `0–2` |
+| `SET_MOTOR_KP,<kp>` | `SET_MOTOR_KP,4` | 只更新四輪共用 motor Kp `0–40`；Ki/Kd 保持現值 |
 | `SET_BASE_RPM,<rpm>` | `SET_BASE_RPM,220` | 基準速度 `10–250 RPM` |
 | `SET_LINE_PID,<kp>,<ki>,<kd>` | `SET_LINE_PID,40,0.5,1` | 外環：Kp `0–200`、Ki/Kd `0–20` |
-| `SET_WHEEL_PID,<kp>,<ki>,<kd>` | `SET_WHEEL_PID,4,6.5,0.02` | 設定四輪共用基準增益，再套用既有輪別倍率；Kp `0–40`、Ki `0–65`、Kd `0–2` |
 
-參數只保存在 RAM，重開機會回到韌體預設值；每次測試開始時會把當次有效設定存入 Flash。為保護待匯出的資料，車輛運行中或 Flash 有待處理記錄時，韌體會拒絕調參。調整後可送 `GET_PID` 確認，再按 B1 執行測試。`live_pid_plot` 完成當趟圖檔與 CSV 匯出並收到 `#ACK_OK` 後，也會提示輸入下一趟 motor Kp，並透過 `SET_MOTOR_KP` 套用。
+直接使用序列終端時，例：`SET_WHEEL_PID,4,6.5,0.02` 調輪速 PID，`SET_BASE_RPM,220` 調直行基準 RPM，最後送 `GET_PID` 確認。參數只保存在 RAM，重開機會回到韌體預設值；每次測試開始時會把當次有效設定存入 Flash。為保護待匯出的資料，車輛運行中或 Flash 有待處理記錄時，韌體會拒絕調參。MATLAB 完成當趟 PNG/CSV 匯出並收到 `#ACK_OK` 後，會讀取目前值、詢問下一趟 Kp/Ki/Kd/RPM；所有輸入都是選填，按 Enter 保留該項設定。套用後 MATLAB 會再次送 `GET_PID` 驗證，設定只對接下來的測試生效。
 
 ---
 
@@ -269,9 +269,9 @@ MATLAB 第三張圖會由四輪實際 RPM 解算車體前向速度、橫向速�
 ### 30 秒測試與 MATLAB PID 繪圖
 
 1. 先 Build 並燒錄韌體。測試時拔除 ZS-040 的 `RXD`/`TXD`，避免共用 USART2。運行期間 Nucleo 必須持續有電；可先保持 USB 連接。
-2. 若要先設定 Kp，車輛停止且沒有待匯出 Flash 記錄時，用序列終端送 `SET_MOTOR_KP,<kp>`（例如 `SET_MOTOR_KP,4`），再用 `GET_PID` 確認。也可以在 MATLAB 匯出前一趟後輸入下一趟 Kp。將車放在固定路線起點並清出前方空間，確認 B1 已放開後按板載藍色 B1；車會運行 30 秒後自動停車，運行中再按 B1 可提早停車。
+2. 若要先設定輪速 PID 與 RPM，車輛停止且沒有待匯出 Flash 記錄時，用序列終端送 `SET_WHEEL_PID,4,6.5,0.02` 與 `SET_BASE_RPM,220`，再送 `GET_PID` 確認。也可以在 MATLAB 匯出前一趟後逐項輸入下一趟 Kp/Ki/Kd/RPM。將車放在固定路線起點並清出前方空間，確認 B1 已放開後按板載藍色 B1；車會運行 30 秒後自動停車，運行中再按 B1 可提早停車。
 3. 車停下後，韌體會把記錄寫入 Flash；此時可拔除 USB，之後再接回電腦下載。確認 `matlab/live_pid_plot.m` 的 `portName`（預設 `COM3`），執行 `live_pid_plot`。
-4. MATLAB 會先確認輸出資料夾和既有 `pid_history.csv` 可寫，再送出 `DUMP`。若 CSV 正被其他程式占用，請先關閉該檔案再重跑；程式會在讀取 Flash 前提示，避免產生無法配對到 CSV 紀錄的圖檔。完整下載後，程式自動產生唯一 `run_id` 和匯出時間；路線、電池電壓、載重及人工實驗編號不再詢問，對應欄位留空。程式產生循跡／外環輸出圖、四輪目標／實際轉速圖、編碼器里程推算軌跡圖和時間加權摘要，輸出三張 300 DPI PNG，並追加逐筆記錄到 `pid_history.csv`。三張 PNG 和 CSV 都確認成功後，MATLAB 自動送 `ACK`；若匯出失敗，Flash 記錄會保留。收到 `#ACK_OK` 後，程式詢問下一趟 motor Kp（`0–40`）；輸入後由 UART 套用，按 Enter 保留現值，最後由使用者按 B1 啟動測試。
+4. MATLAB 會先確認輸出資料夾和既有 `pid_history.csv` 可寫，再送出 `DUMP`。若 CSV 正被其他程式占用，請先關閉該檔案再重跑；程式會在讀取 Flash 前提示，避免產生無法配對到 CSV 紀錄的圖檔。完整下載後，程式自動產生唯一 `run_id` 和匯出時間；路線、電池電壓、載重及人工實驗編號不再詢問，對應欄位留空。程式產生循跡／外環輸出圖、四輪目標／實際轉速圖、編碼器里程推算軌跡圖和時間加權摘要，輸出三張 300 DPI PNG，並追加逐筆記錄到 `pid_history.csv`。三張 PNG 和 CSV 都確認成功後，MATLAB 自動送 `ACK`；若匯出失敗，Flash 記錄會保留。收到 `#ACK_OK` 後，MATLAB 讀取韌體目前 PID/RPM 設定，逐項詢問下一趟輪速 Kp、Ki、Kd、基準 RPM，透過 UART 套用並讀回確認；任一項按 Enter 即保留原值，最後由使用者按 B1 啟動測試。
 
 每次 30 秒記錄約 300 筆，名目取樣週期為 100ms，實際間隔請以 `t_ms` 為準。若要在 USB 拔除期間運行，Nucleo 仍需由另一個合規電源供電；單獨拔掉唯一的 USB 電源，車不會運作。STM32F446RE 的最後一個 128 KB Flash Sector 專供遙測記錄使用，linker 已將程式可用區限制在前 384 KB。新版 Flash 格式會保存每次測試的參數；韌體仍支援下載舊版 Flash 記錄，但舊記錄沒有參數欄位，CSV 會將其標示為未知。燒錄新版韌體前，請先下載任何待處理的舊記錄；新韌體可讀舊記錄，但舊版韌體無法讀取新版記錄。
 

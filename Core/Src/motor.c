@@ -41,7 +41,7 @@ static const int8_t enc_dir[4] = {ENC_DIR_FL, ENC_DIR_RL, ENC_DIR_FR, ENC_DIR_RR
 // above target and the right pair below target; confirm with the next fixed run.
 static const float wheel_kp_scale[4] = {1.5f, 1.5f, 1.5f, 1.5f};
 static const float wheel_ki_scale[4] = {1.0f, 1.0f, 1.2f, 1.2f};
-static const float wheel_kd_scale[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+static const float wheel_kd_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
 // 取得對應輪子的編碼器計數值
 static uint16_t Read_Raw_Encoder(uint8_t idx) {

@@ -58,7 +58,9 @@
 #define FLASH_LOG_LEGACY_VERSION 1U
 #define FLASH_LOG_CONFIG_VERSION 2U
 #define FLASH_LOG_SAMPLE_VERSION 3U
-#define FLASH_LOG_VERSION       4U
+#define FLASH_LOG_MOTOR_CONFIG_VERSION 4U
+#define FLASH_LOG_VERSION       5U
+#define LINE_D_FILTER_TAU_S     0.04f   // 外環 D 項指數低通時間常數
 // 設為 1 可暫時使用 Nucleo USB VCP 經 USART2/UART5 橋接 HC-05 AT 指令；平常保持 0。
 #define ENABLE_HC05_AT_BRIDGE     0
 /* USER CODE END PD */
@@ -146,6 +148,7 @@ typedef struct {
     uint32_t pid_update_interval_ms;
 } LegacyFlashLogHeaderV3;
 
+// v4 metadata layout; retained for reading logs written before line D filtering.
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -169,11 +172,40 @@ typedef struct {
     uint32_t pid_update_interval_ms;
     float base_pwm;
     float motor_kp;
+} LegacyFlashLogHeaderV4;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t sample_count;
+    uint32_t run_started_tick;
+    float base_rpm;
+    float line_kp;
+    float line_ki;
+    float line_kd;
+    float line_integral_limit;
+    float line_output_limit;
+    float wheel_kp[4];
+    float wheel_ki[4];
+    float wheel_kd[4];
+    float wheel_integral_limit;
+    float wheel_output_limit;
+    float wheel_rpm_filter_tau_s;
+    float encoder_ppr;
+    uint32_t test_duration_ms;
+    uint32_t telemetry_interval_ms;
+    uint32_t pid_update_interval_ms;
+    float base_pwm;
+    float motor_kp;
+    float line_d_filter_tau_s;
 } FlashLogHeader;
 
 _Static_assert((sizeof(FlashLogHeader) % sizeof(uint32_t)) == 0U,
                "Flash log header must be word aligned");
 _Static_assert(sizeof(FlashLogHeader) ==
+                   (sizeof(LegacyFlashLogHeaderV4) + sizeof(float)),
+               "Flash v5 header must append the line D filter constant");
+_Static_assert(sizeof(LegacyFlashLogHeaderV4) ==
                    (sizeof(LegacyFlashLogHeaderV3) + (2U * sizeof(float))),
                "Flash v4 header must preserve the v2/v3 metadata prefix");
 _Static_assert((sizeof(RunLogSample) % sizeof(uint32_t)) == 0U,
@@ -271,6 +303,7 @@ static uint8_t Load_Flash_Log(void) {
         (legacy_header->version != FLASH_LOG_LEGACY_VERSION &&
          legacy_header->version != FLASH_LOG_CONFIG_VERSION &&
          legacy_header->version != FLASH_LOG_SAMPLE_VERSION &&
+         legacy_header->version != FLASH_LOG_MOTOR_CONFIG_VERSION &&
          legacy_header->version != FLASH_LOG_VERSION) ||
         legacy_header->sample_count == 0U ||
         legacy_header->sample_count > TELEMETRY_MAX_SAMPLES) {
@@ -280,7 +313,9 @@ static uint8_t Load_Flash_Log(void) {
     size_t header_size = (legacy_header->version == FLASH_LOG_LEGACY_VERSION)
         ? sizeof(LegacyFlashLogHeader)
         : (legacy_header->version == FLASH_LOG_VERSION)
-            ? sizeof(FlashLogHeader) : sizeof(LegacyFlashLogHeaderV3);
+            ? sizeof(FlashLogHeader)
+            : (legacy_header->version == FLASH_LOG_MOTOR_CONFIG_VERSION)
+                ? sizeof(LegacyFlashLogHeaderV4) : sizeof(LegacyFlashLogHeaderV3);
     size_t sample_size = (legacy_header->version >= FLASH_LOG_SAMPLE_VERSION)
         ? sizeof(RunLogSample) : sizeof(LegacyRunLogSample);
     if ((header_size + ((size_t)legacy_header->sample_count * sample_size)) >
@@ -374,6 +409,7 @@ static void Capture_Run_PID_Config(void) {
     active_run_config.pid_update_interval_ms = PID_UPDATE_INTERVAL_MS;
     active_run_config.base_pwm = (float)MOTOR_BASE_PWM;
     active_run_config.motor_kp = Motor_PID_Get_Base_Kp();
+    active_run_config.line_d_filter_tau_s = line_pid.derivative_filter_tau_s;
 
     for (uint8_t i = 0U; i < 4U; i++) {
         Motor_PID_Get_Gains((uint8_t)(i + 1U),
@@ -537,7 +573,7 @@ static void Dump_Run_Log(void) {
         if (loaded_flash_version >= FLASH_LOG_VERSION) {
             config_length = snprintf(config_line + config_used,
                                      sizeof(config_line) - config_used,
-                                     ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu,%.6f,%.6f\r\n",
+                                     ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu,%.6f,%.6f,%.6f\r\n",
                                      config->wheel_integral_limit,
                                      config->wheel_output_limit,
                                      config->wheel_rpm_filter_tau_s,
@@ -545,7 +581,22 @@ static void Dump_Run_Log(void) {
                                      (unsigned long)config->test_duration_ms,
                                      (unsigned long)config->telemetry_interval_ms,
                                      (unsigned long)config->pid_update_interval_ms,
-                                     config->base_pwm, config->motor_kp);
+                                     config->base_pwm, config->motor_kp,
+                                     config->line_d_filter_tau_s);
+        } else if (loaded_flash_version >= FLASH_LOG_MOTOR_CONFIG_VERSION) {
+            const LegacyFlashLogHeaderV4 *config_v4 =
+                (const LegacyFlashLogHeaderV4 *)FLASH_LOG_BASE_ADDRESS;
+            config_length = snprintf(config_line + config_used,
+                                     sizeof(config_line) - config_used,
+                                     ",%.6f,%.6f,%.6f,%.6f,%lu,%lu,%lu,%.6f,%.6f\r\n",
+                                     config_v4->wheel_integral_limit,
+                                     config_v4->wheel_output_limit,
+                                     config_v4->wheel_rpm_filter_tau_s,
+                                     config_v4->encoder_ppr,
+                                     (unsigned long)config_v4->test_duration_ms,
+                                     (unsigned long)config_v4->telemetry_interval_ms,
+                                     (unsigned long)config_v4->pid_update_interval_ms,
+                                     config_v4->base_pwm, config_v4->motor_kp);
         } else {
             config_length = snprintf(config_line + config_used,
                                      sizeof(config_line) - config_used,
@@ -576,7 +627,9 @@ static void Dump_Run_Log(void) {
     size_t header_size = (loaded_flash_version == FLASH_LOG_LEGACY_VERSION)
         ? sizeof(LegacyFlashLogHeader)
         : (loaded_flash_version >= FLASH_LOG_VERSION)
-            ? sizeof(FlashLogHeader) : sizeof(LegacyFlashLogHeaderV3);
+            ? sizeof(FlashLogHeader)
+            : (loaded_flash_version == FLASH_LOG_MOTOR_CONFIG_VERSION)
+                ? sizeof(LegacyFlashLogHeaderV4) : sizeof(LegacyFlashLogHeaderV3);
     const uint8_t *flash_samples = (const uint8_t *)(FLASH_LOG_BASE_ADDRESS + header_size);
     for (uint16_t i = 0U; i < run_log_count; i++) {
         RunLogSample sample;
@@ -645,7 +698,7 @@ static void Poll_UART_Command(void) {
                 printf("#PID_SET_ERROR,BASE_RANGE_OR_FORMAT\r\n");
             } else if (PID_Settings_May_Change()) {
                 configured_base_rpm = value;
-                printf("#PID_SET_OK,BASE_RPM,%.2f\r\n", configured_base_rpm);
+                printf("#PID_SET_OK,BASE_RPM,%.6g\r\n", configured_base_rpm);
             }
         }
         else if (strncmp(command, "SET_LINE_PID,", 13U) == 0) {
@@ -657,8 +710,10 @@ static void Poll_UART_Command(void) {
                 kd < 0.0f || kd > 20.0f) {
                 printf("#PID_SET_ERROR,LINE_RANGE_OR_FORMAT\r\n");
             } else if (PID_Settings_May_Change()) {
+                float derivative_filter_tau_s = line_pid.derivative_filter_tau_s;
                 PID_Init(&line_pid, kp, ki, kd, line_pid.integral_limit,
                          line_pid.output_limit);
+                PID_Set_Derivative_Filter_Tau(&line_pid, derivative_filter_tau_s);
                 printf("#PID_SET_OK,LINE,%.6g,%.6g,%.6g\r\n", kp, ki, kd);
             }
         }
@@ -706,9 +761,10 @@ static uint8_t PID_Settings_May_Change(void) {
 }
 
 static void Print_PID_Settings(void) {
-    printf("#LIVE_CONFIG,BASE_RPM,%.6g,BASE_PWM,%u,MOTOR_KP,%.6g,LINE_PID,%.6g,%.6g,%.6g\r\n",
+    printf("#LIVE_CONFIG,BASE_RPM,%.6g,BASE_PWM,%u,MOTOR_KP,%.6g,LINE_PID,%.6g,%.6g,%.6g,LINE_D_FILTER_TAU,%.6g\r\n",
            configured_base_rpm, (unsigned int)MOTOR_BASE_PWM,
-           Motor_PID_Get_Base_Kp(), line_pid.Kp, line_pid.Ki, line_pid.Kd);
+           Motor_PID_Get_Base_Kp(), line_pid.Kp, line_pid.Ki, line_pid.Kd,
+           line_pid.derivative_filter_tau_s);
     static const char *wheel_names[4] = {"FL", "RL", "FR", "RR"};
     for (uint8_t i = 0U; i < 4U; i++) {
         float kp, ki, kd;
@@ -1002,6 +1058,7 @@ int main(void)
 
   // 4. 初始化外環循跡 PID (輸出限幅允許急彎內側輪反轉)
   PID_Init(&line_pid, 40.0f, 0.5f, 1.0f, 20.0f, 120.0f);
+  PID_Set_Derivative_Filter_Tau(&line_pid, LINE_D_FILTER_TAU_S);
 
   uint32_t last_pid_tick = HAL_GetTick();
 #if ENABLE_ULTRASONIC_AVOID

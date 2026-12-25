@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+<defs>
+ <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M1 1L9 5 1 9" fill="none" stroke="#9ba6ad" stroke-width="1.5"/></marker>
+ <style>
+ .bg{fill:#17191a}.box{fill:#00294b;stroke:#164b70;stroke-width:2}.txt{font:600 21px 'Microsoft JhengHei',Arial,sans-serif;fill:#a8d7ff}.small{font:500 17px 'Microsoft JhengHei',Arial,sans-serif;fill:#a8d7ff}.line{fill:none;stroke:#90999e;stroke-width:2;marker-end:url(#arr)}.plain{fill:none;stroke:#90999e;stroke-width:2}
+ </style>
+</defs>
+<rect width="1600" height="900" class="bg"/>
+<!-- primary controller flow -->
+<rect x="55" y="140" width="190" height="105" rx="20" class="box"/><text x="150" y="185" text-anchor="middle" class="txt">循跡感測器</text><text x="150" y="216" text-anchor="middle" class="small">循跡位置誤差</text>
+<rect x="300" y="140" width="190" height="105" rx="20" class="box"/><text x="395" y="180" text-anchor="middle" class="txt">外環：循跡 PID</text><text x="395" y="213" text-anchor="middle" class="small">轉向修正量</text>
+<rect x="555" y="140" width="190" height="105" rx="20" class="box"/><text x="650" y="180" text-anchor="middle" class="txt">目標轉速計算</text><text x="650" y="213" text-anchor="middle" class="small">加入基準 RPM</text>
+<rect x="810" y="140" width="190" height="105" rx="20" class="box"/><text x="905" y="180" text-anchor="middle" class="txt">四輪目標轉速</text><text x="905" y="213" text-anchor="middle" class="small">FL / RL / FR / RR</text>
+<rect x="1065" y="140" width="190" height="105" rx="20" class="box"/><text x="1160" y="180" text-anchor="middle" class="txt">內環：四輪速度 PID</text><text x="1160" y="213" text-anchor="middle" class="small">速度控制</text>
+<rect x="1320" y="140" width="225" height="105" rx="20" class="box"/><text x="1432" y="180" text-anchor="middle" class="txt">馬達與麥克納姆車</text><text x="1432" y="213" text-anchor="middle" class="small">四輪驅動</text>
+<path d="M245 192H290M490 192H545M745 192H800M1000 192H1055M1255 192H1310" class="line"/>
+<!-- baseline input -->
+<rect x="555" y="315" width="190" height="80" rx="18" class="box"/><text x="650" y="350" text-anchor="middle" class="txt">基準轉速 RPM</text><text x="650" y="378" text-anchor="middle" class="small">速度設定</text>
+<path d="M650 315V255" class="line"/>
+<!-- feedback sensor and data -->
+<rect x="1185" y="330" width="190" height="85" rx="18" class="box"/><text x="1280" y="366" text-anchor="middle" class="txt">四輪編碼器</text><text x="1280" y="395" text-anchor="middle" class="small">四輪實際 RPM</text>
+<path d="M1432 245V372H1385" class="line"/>
+<path d="M1185 372H1160V255" class="line"/>
+<!-- divider -->
+<path d="M55 485H1545" stroke="#3b4145" stroke-width="2"/>
+<text x="65" y="535" class="txt">實驗資料分析流程</text>
+<!-- analysis row -->
+<rect x="100" y="620" width="230" height="110" rx="20" class="box"/><text x="215" y="665" text-anchor="middle" class="txt">STM32 遙測記錄</text><text x="215" y="698" text-anchor="middle" class="small">循跡與四輪轉速</text>
+<rect x="405" y="620" width="200" height="110" rx="20" class="box"/><text x="505" y="665" text-anchor="middle" class="txt">CSV 實驗資料</text><text x="505" y="698" text-anchor="middle" class="small">逐筆記錄</text>
+<rect x="680" y="620" width="200" height="110" rx="20" class="box"/><text x="780" y="665" text-anchor="middle" class="txt">RMSE 與參數比較</text><text x="780" y="698" text-anchor="middle" class="small">速度／Kp</text>
+<rect x="955" y="620" width="200" height="110" rx="20" class="box"/><text x="1055" y="665" text-anchor="middle" class="txt">2D／3D 圖表</text><text x="1055" y="698" text-anchor="middle" class="small">性能分布</text>
+<rect x="1230" y="620" width="250" height="110" rx="20" class="box"/><text x="1355" y="665" text-anchor="middle" class="txt">研究發現與結論</text><text x="1355" y="698" text-anchor="middle" class="small">結果整理</text>
+<path d="M330 675H395M605 675H670M880 675H945M1155 675H1220" class="line"/>
+<!-- telemetry tap -->
+<path d="M650 395V535H215V610" class="plain"/><path d="M1280 415V535H215" class="plain"/><path d="M905 255V460H215" class="plain"/>
+<circle cx="215" cy="535" r="5" fill="#a8d7ff"/>
+</svg>

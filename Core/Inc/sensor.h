@@ -13,6 +13,9 @@ typedef struct {
     float Kd;
     float integral;
     float prev_error;
+    float derivative_filtered;
+    float derivative_filter_tau_s;
+    uint8_t derivative_initialized;
     float integral_limit; // 積分限幅 (抗飽和 Anti-windup)
     float output_limit;   // 輸出限幅
 } PID_Controller;
@@ -28,6 +31,7 @@ float Read_Ultrasonic_Distance(void);
 
 // PID 演算法函式
 void PID_Init(PID_Controller *pid, float kp, float ki, float kd, float i_limit, float out_limit);
+void PID_Set_Derivative_Filter_Tau(PID_Controller *pid, float tau_s);
 float PID_Compute(PID_Controller *pid, float error, float dt);
 void PID_Reset(PID_Controller *pid);
 

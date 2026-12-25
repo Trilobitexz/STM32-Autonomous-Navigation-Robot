@@ -1,5 +1,5 @@
 function live_pid_plot()
-% Archive one run, ACK after verified exports, then configure the next motor Kp.
+% Export and ACK a saved run when present, then configure the next run over UART.
 
 closePidPlotFigures();
 
@@ -44,6 +44,11 @@ response = readSerialLine(device, portName, "waiting for the DUMP response", ava
 while ~startsWith(response, "#DUMP_BEGIN,")
     if startsWith(response, "#CONFIG,")
         configLine = response;
+    elseif response == "#DUMP_ERROR,NO_DATA"
+        disp("No saved STM32 run is pending; configure settings for the next run.");
+        configureNextRunPid(device, portName, availablePortsText);
+        clear device;
+        return;
     elseif startsWith(response, "#DUMP_ERROR,")
         error("STM32 could not provide the log: %s", response);
     end
@@ -134,9 +139,15 @@ gridColor = [0.82 0.86 0.90];
 zeroColor = [0.48 0.53 0.59];
 if config.known
     if isfinite(config.values(29))
-        configTitle = sprintf("Line PID %.3g / %.3g / %.3g | Motor Kp %.3g | Base PWM %.0f", ...
-            config.values(4), config.values(5), config.values(6), ...
-            config.values(29), config.values(28));
+        if isfinite(config.values(30))
+            configTitle = sprintf("Line PID %.3g / %.3g / %.3g | D tau %.3g s | Motor Kp %.3g | Base PWM %.0f", ...
+                config.values(4), config.values(5), config.values(6), ...
+                config.values(30), config.values(29), config.values(28));
+        else
+            configTitle = sprintf("Line PID %.3g / %.3g / %.3g | Motor Kp %.3g | Base PWM %.0f", ...
+                config.values(4), config.values(5), config.values(6), ...
+                config.values(29), config.values(28));
+        end
     else
         configTitle = sprintf("Legacy config | Line PID %.3g / %.3g / %.3g | Motor Kp/PWM unknown", ...
             config.values(4), config.values(5), config.values(6));
@@ -185,8 +196,9 @@ figureWheels = figure("Name", "Four Wheel Speed PID", "Color", "w", ...
     "Position", [100 100 1100 850], "Visible", "off");
 layoutWheels = tiledlayout(figureWheels, 2, 2, "TileSpacing", "compact");
 if config.known && isfinite(config.values(29))
-    wheelTitle = sprintf("Wheel Speed Tracking | Target base %.1f RPM | PWM feedforward %.0f | Motor Kp %.3g", ...
-        config.values(3), config.values(28), config.values(29));
+    wheelTitle = sprintf("Wheel RPM tracking | Base %.1f RPM | Motor PID Kp/Ki/Kd %.3g / %.3g / %.3g | PWM %.0f", ...
+        config.values(3), config.values(29), config.values(10), ...
+        config.values(11), config.values(28));
 else
     wheelTitle = "Wheel Speed Tracking | Legacy motor Kp/PWM unknown";
 end
@@ -284,29 +296,54 @@ fprintf("Saved 300 DPI PNGs:\n%s\n%s\n%s\n", linePng, wheelPng, trajectoryPng);
 fprintf("Appended run %s to:\n%s\n", runId, csvPath);
 disp("STM32 log acknowledged after PNG and CSV export.");
 
-nextMotorKp = promptNextMotorKp(config);
-if isfinite(nextMotorKp)
-    command = sprintf("SET_MOTOR_KP,%.6g", nextMotorKp);
+configureNextRunPid(device, portName, availablePortsText);
+clear device;
+end
+
+function configureNextRunPid(device, portName, availablePortsText)
+currentPid = readLivePidSettings(device, portName, availablePortsText);
+nextPid = promptNextPidSettings(currentPid);
+if nextPid.motorPidChanged
+    command = sprintf("SET_WHEEL_PID,%.6g,%.6g,%.6g", ...
+        nextPid.motorKp, nextPid.motorKi, nextPid.motorKd);
     writeline(device, command);
-    response = readSerialLine(device, portName, "waiting for the next motor Kp confirmation", ...
-        availablePortsText);
+    response = readSerialLine(device, portName, ...
+        "waiting for the next wheel PID confirmation", availablePortsText);
     responseParts = split(response, ",");
-    appliedMotorKp = NaN;
+    if numel(responseParts) ~= 5 || responseParts(1) ~= "#PID_SET_OK" || ...
+            responseParts(2) ~= "WHEEL_BASE" || ...
+            any(~isfinite(str2double(responseParts(3:5))))
+        error("Wheel PID update was not applied: %s", response);
+    end
+    % split may return a column; align it with requestedGains before comparing.
+    appliedGains = reshape(str2double(responseParts(3:5)), 1, 3);
+    requestedGains = [nextPid.motorKp, nextPid.motorKi, nextPid.motorKd];
+    if any(abs(appliedGains - requestedGains) > max(1e-5, abs(requestedGains) * 1e-5))
+        error("STM32 acknowledged different wheel PID gains: %s", response);
+    end
+end
+if nextPid.baseRpmChanged
+    command = sprintf("SET_BASE_RPM,%.6g", nextPid.baseRpm);
+    writeline(device, command);
+    response = readSerialLine(device, portName, ...
+        "waiting for the next base RPM confirmation", availablePortsText);
+    responseParts = split(response, ",");
+    appliedBaseRpm = NaN;
     if numel(responseParts) == 3
-        appliedMotorKp = str2double(responseParts(3));
+        appliedBaseRpm = str2double(responseParts(3));
     end
     if numel(responseParts) ~= 3 || responseParts(1) ~= "#PID_SET_OK" || ...
-            responseParts(2) ~= "MOTOR_KP" || ...
-            ~isfinite(appliedMotorKp) || ...
-            abs(appliedMotorKp - nextMotorKp) > max(1e-5, abs(nextMotorKp) * 1e-5)
-        error("Exports and ACK succeeded, but the next motor Kp was not applied: %s", response);
+            responseParts(2) ~= "BASE_RPM" || ~isfinite(appliedBaseRpm) || ...
+            abs(appliedBaseRpm - nextPid.baseRpm) > max(1e-5, abs(nextPid.baseRpm) * 1e-5)
+        error("Base RPM update was not applied: %s", response);
     end
-    fprintf("Next motor Kp set to %.6g. Base PWM remains %u. Press B1 when the robot is ready.\n", ...
-        nextMotorKp, uint16(200));
-else
-    disp("Motor Kp unchanged. Base PWM remains 200. Press B1 when the robot is ready.");
 end
-clear device;
+
+appliedPid = readLivePidSettings(device, portName, availablePortsText);
+verifyLivePidSettings(appliedPid, nextPid);
+fprintf("Next run settings: wheel PID Kp/Ki/Kd = %.6g / %.6g / %.6g, " + ...
+    "base RPM = %.6g; fixed PWM remains 200. Press B1 when ready.\n", ...
+    appliedPid.motorKp, appliedPid.motorKi, appliedPid.motorKd, appliedPid.baseRpm);
 end
 
 function closePidPlotFigures()
@@ -404,30 +441,93 @@ else
 end
 end
 
-function nextMotorKp = promptNextMotorKp(config)
-minimumMotorKp = 0;
-maximumMotorKp = 40;
-if config.known && isfinite(config.values(29))
-    promptText = sprintf("Next motor Kp (%.0f-%.0f; Enter keeps %.6g): ", ...
-        minimumMotorKp, maximumMotorKp, config.values(29));
-else
-    promptText = sprintf("Next motor Kp (%.0f-%.0f; Enter keeps the current setting): ", ...
-        minimumMotorKp, maximumMotorKp);
+function settings = readLivePidSettings(device, portName, availablePortsText)
+writeline(device, "GET_PID");
+response = readSerialLine(device, portName, "waiting for live PID settings", availablePortsText);
+while ~startsWith(response, "#LIVE_CONFIG,")
+    response = readSerialLine(device, portName, "waiting for #LIVE_CONFIG", availablePortsText);
 end
 
+configParts = split(response, ",");
+if numel(configParts) ~= 13 || configParts(2) ~= "BASE_RPM" || ...
+        configParts(4) ~= "BASE_PWM" || configParts(6) ~= "MOTOR_KP" || ...
+        configParts(8) ~= "LINE_PID" || configParts(12) ~= "LINE_D_FILTER_TAU"
+    error("Malformed live PID configuration from STM32: %s", response);
+end
+settings.baseRpm = str2double(configParts(3));
+settings.motorKp = str2double(configParts(7));
+settings.lineDerivativeFilterTau = str2double(configParts(13));
+settings.wheelKp = nan(1, 4);
+settings.wheelKi = nan(1, 4);
+settings.wheelKd = nan(1, 4);
+wheelNames = ["FL", "RL", "FR", "RR"];
+for k = 1:4
+    response = readSerialLine(device, portName, ...
+        sprintf("waiting for live wheel PID settings %d of 4", k), availablePortsText);
+    parts = split(response, ",");
+    if numel(parts) ~= 5 || parts(1) ~= "#LIVE_WHEEL" || parts(2) ~= wheelNames(k)
+        error("Malformed live wheel PID settings from STM32: %s", response);
+    end
+    settings.wheelKp(k) = str2double(parts(3));
+    settings.wheelKi(k) = str2double(parts(4));
+    settings.wheelKd(k) = str2double(parts(5));
+end
+
+% FL uses unity Ki/Kd scale, so it exposes the common wheel PID base values.
+settings.motorKi = settings.wheelKi(1);
+settings.motorKd = settings.wheelKd(1);
+allValues = [settings.baseRpm, settings.motorKp, settings.lineDerivativeFilterTau, settings.wheelKp, ...
+    settings.wheelKi, settings.wheelKd];
+if any(~isfinite(allValues))
+    error("STM32 returned a nonnumeric PID setting.");
+end
+end
+
+function settings = promptNextPidSettings(current)
+fprintf("Current wheel PID base gains: Kp %.6g, Ki %.6g, Kd %.6g; base RPM %.6g; line D tau %.6g s.\n", ...
+    current.motorKp, current.motorKi, current.motorKd, current.baseRpm, ...
+    current.lineDerivativeFilterTau);
+settings = current;
+settings.motorKp = promptBoundedSetting("Motor Kp", current.motorKp, 0, 40);
+settings.motorKi = promptBoundedSetting("Motor Ki", current.motorKi, 0, 65);
+settings.motorKd = promptBoundedSetting("Motor Kd", current.motorKd, 0, 2);
+settings.baseRpm = promptBoundedSetting("Base RPM", current.baseRpm, 10, 250);
+settings.motorPidChanged = any(abs([settings.motorKp - current.motorKp, ...
+    settings.motorKi - current.motorKi, settings.motorKd - current.motorKd]) > ...
+    max(1e-5, abs([current.motorKp, current.motorKi, current.motorKd]) * 1e-5));
+settings.baseRpmChanged = abs(settings.baseRpm - current.baseRpm) > ...
+    max(1e-5, abs(current.baseRpm) * 1e-5);
+end
+
+function value = promptBoundedSetting(name, current, minimum, maximum)
+promptText = sprintf("Next %s (%.6g-%.6g; Enter keeps %.6g): ", ...
+    name, minimum, maximum, current);
 while true
     raw = strtrim(input(promptText, "s"));
     if strlength(string(raw)) == 0
-        nextMotorKp = NaN;
+        value = current;
         return;
     end
     value = str2double(raw);
-    if isfinite(value) && value >= minimumMotorKp && value <= maximumMotorKp
-        nextMotorKp = value;
+    if isfinite(value) && value >= minimum && value <= maximum
         return;
     end
-    fprintf("Enter a motor Kp from %.0f to %.0f, or press Enter to keep the current setting.\n", ...
-        minimumMotorKp, maximumMotorKp);
+    fprintf("Enter %s from %.6g to %.6g, or press Enter to keep the current value.\n", ...
+        name, minimum, maximum);
+end
+end
+
+function verifyLivePidSettings(applied, requested)
+tolerance = max(1e-5, abs([requested.motorKp, requested.motorKi, ...
+    requested.motorKd, requested.baseRpm, requested.lineDerivativeFilterTau]) * 1e-5);
+actual = [applied.motorKp, applied.motorKi, applied.motorKd, applied.baseRpm, ...
+    applied.lineDerivativeFilterTau];
+expected = [requested.motorKp, requested.motorKi, requested.motorKd, ...
+    requested.baseRpm, requested.lineDerivativeFilterTau];
+if any(abs(actual - expected) > tolerance)
+    error("STM32 live settings do not match requested values. Requested Kp/Ki/Kd/RPM/D-tau %.6g/%.6g/%.6g/%.6g/%.6g; applied %.6g/%.6g/%.6g/%.6g/%.6g.", ...
+        expected(1), expected(2), expected(3), expected(4), expected(5), ...
+        actual(1), actual(2), actual(3), actual(4), actual(5));
 end
 end
 
@@ -435,7 +535,7 @@ function config = parseFlashConfig(configLine)
 config.known = false;
 config.source = "legacy_unknown";
 config.version = 0;
-config.values = nan(29, 1);
+config.values = nan(30, 1);
 config.values(1) = 0;
 if strlength(configLine) == 0
     return;
@@ -446,11 +546,12 @@ if numel(tokens) == 3 && tokens(2) == "UNKNOWN"
     config.values(1) = str2double(tokens(3));
     return;
 end
-if ~ismember(numel(tokens), [28 30]) || tokens(1) ~= "#CONFIG"
+if ~ismember(numel(tokens), [28 30 31]) || tokens(1) ~= "#CONFIG"
     error("Malformed STM32 PID configuration line: %s", configLine);
 end
 values = str2double(tokens(2:end));
-if any(~isfinite(values)) || ~ismember(values(1), [2 3 4]) || ...
+if any(~isfinite(values)) || ~ismember(values(1), [2 3 4 5]) || ...
+        (values(1) == 5 && numel(values) ~= 30) || ...
         (values(1) == 4 && numel(values) ~= 29) || ...
         (values(1) < 4 && numel(values) ~= 27)
     error("Unsupported or invalid STM32 PID configuration line: %s", configLine);
@@ -587,6 +688,9 @@ end
 if config.known
     fprintf("Line PID Kp/Ki/Kd: %.6g / %.6g / %.6g\n", ...
         config.values(4), config.values(5), config.values(6));
+    if isfinite(config.values(30))
+        fprintf("Line PID derivative filter tau: %.6g s\n", config.values(30));
+    end
     if isfinite(config.values(29))
         fprintf("Motor Kp %.6g; fixed PWM feedforward %.0f/1000 (%.1f%% duty)\n", ...
             config.values(29), config.values(28), config.values(28) / 10);
@@ -615,7 +719,7 @@ configNames = ["flash_version", "run_started_tick", "base_rpm", ...
     "fr_kp", "fr_ki", "fr_kd", "rr_kp", "rr_ki", "rr_kd", ...
     "wheel_integral_limit", "wheel_output_limit", "wheel_rpm_filter_tau_s", ...
     "encoder_ppr", "test_duration_ms", "telemetry_interval_ms", "pid_update_interval_ms", ...
-    "base_pwm", "motor_kp"];
+    "base_pwm", "motor_kp", "line_d_filter_tau_s"];
 configTable = array2table(repmat(config.values(:).', rowCount, 1), ...
     "VariableNames", cellstr(configNames));
 odometryTable = table( ...

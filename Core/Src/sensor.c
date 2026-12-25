@@ -1,4 +1,5 @@
 #include "sensor.h"
+#include <math.h>
 
 /* ================= 腳位定義區 ================= */
 // 5 路循跡模組 (TCRT5000)
@@ -101,16 +102,30 @@ void PID_Init(PID_Controller *pid, float kp, float ki, float kd, float i_limit, 
     pid->Kd = kd;
     pid->integral = 0.0f;
     pid->prev_error = 0.0f;
+    pid->derivative_filtered = 0.0f;
+    pid->derivative_filter_tau_s = 0.0f;
+    pid->derivative_initialized = 0U;
     pid->integral_limit = i_limit;
     pid->output_limit = out_limit;
+}
+
+void PID_Set_Derivative_Filter_Tau(PID_Controller *pid, float tau_s) {
+    if (pid == NULL || !isfinite(tau_s) || tau_s < 0.0f) return;
+    pid->derivative_filter_tau_s = tau_s;
+    pid->derivative_filtered = 0.0f;
+    pid->derivative_initialized = 0U;
 }
 
 void PID_Reset(PID_Controller *pid) {
     pid->integral = 0.0f;
     pid->prev_error = 0.0f;
+    pid->derivative_filtered = 0.0f;
+    pid->derivative_initialized = 0U;
 }
 
 float PID_Compute(PID_Controller *pid, float error, float dt) {
+    if (pid == NULL || !isfinite(error) || !isfinite(dt) || dt <= 0.0f) return 0.0f;
+
     float p_out = pid->Kp * error;
 
     pid->integral += error * dt;
@@ -118,7 +133,22 @@ float PID_Compute(PID_Controller *pid, float error, float dt) {
     else if (pid->integral < -pid->integral_limit) pid->integral = -pid->integral_limit;
     float i_out = pid->Ki * pid->integral;
 
-    float derivative = (error - pid->prev_error) / dt;
+    float derivative = 0.0f;
+    if (pid->derivative_initialized) {
+        float raw_derivative = (error - pid->prev_error) / dt;
+        if (pid->derivative_filter_tau_s > 0.0f) {
+            float alpha = 1.0f - expf(-dt / pid->derivative_filter_tau_s);
+            pid->derivative_filtered += alpha *
+                (raw_derivative - pid->derivative_filtered);
+        } else {
+            pid->derivative_filtered = raw_derivative;
+        }
+        derivative = pid->derivative_filtered;
+    } else {
+        // Seed from the first measurement instead of differentiating from zero.
+        pid->derivative_initialized = 1U;
+        pid->derivative_filtered = 0.0f;
+    }
     float d_out = pid->Kd * derivative;
     pid->prev_error = error;
 

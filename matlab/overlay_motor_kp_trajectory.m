@@ -30,7 +30,7 @@ figureHandle = figure('Name', 'Motor Kp Trajectory Overlay', ...
 ax = axes(figureHandle);
 hold(ax, 'on');
 colormap(ax, turbo(256));
-caxis(ax, [minimumKp maximumKp]);
+clim(ax, [minimumKp maximumKp]);
 colorMap = turbo(256);
 keptKp = zeros(0, 1);
 excludedStraight = 0;

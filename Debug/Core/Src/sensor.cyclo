@@ -1,8 +1,9 @@
-../Core/Src/sensor.c:24:6:DWT_Init	1
-../Core/Src/sensor.c:30:6:Delay_us	2
-../Core/Src/sensor.c:37:9:Read_Track_Sensor	1
-../Core/Src/sensor.c:53:7:Get_Line_Error	5
-../Core/Src/sensor.c:75:7:Read_Ultrasonic_Distance	5
-../Core/Src/sensor.c:98:6:PID_Init	1
-../Core/Src/sensor.c:108:6:PID_Reset	1
-../Core/Src/sensor.c:113:7:PID_Compute	5
+../Core/Src/sensor.c:25:6:DWT_Init	1
+../Core/Src/sensor.c:31:6:Delay_us	2
+../Core/Src/sensor.c:38:9:Read_Track_Sensor	1
+../Core/Src/sensor.c:54:7:Get_Line_Error	5
+../Core/Src/sensor.c:76:7:Read_Ultrasonic_Distance	5
+../Core/Src/sensor.c:99:6:PID_Init	1
+../Core/Src/sensor.c:112:6:PID_Set_Derivative_Filter_Tau	4
+../Core/Src/sensor.c:119:6:PID_Reset	1
+../Core/Src/sensor.c:126:7:PID_Compute	11
