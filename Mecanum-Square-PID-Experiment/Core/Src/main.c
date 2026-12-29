@@ -83,9 +83,9 @@ typedef struct {
 
 // --- 2. 競賽軌跡預設尺寸與方形模式 (mm) ---
 #define SQUARE_USE_TURN_90          1       // 1 = 方案 B (純直行 105cm + 原地逆時針轉 90 度，不橫移); 0 = 方案 A (全向橫移)
-#define DEFAULT_SQUARE_SIDE_MM      1085.0f // 目標 105 cm (+3.3% 補償高速輪胎滑移與有效輪徑)
+#define DEFAULT_SQUARE_SIDE_MM      1065.0f // 目標 105 cm (實測微調為 106.5 cm)
 #define DEFAULT_CIRCLE_DIAMETER_MM  500.0f  // 圓形直徑 50 cm (半徑 25 cm)
-#define DEFAULT_TURN90_SCALE        0.91f   // 90 度原地旋轉比例校正 (修正高速旋轉慣性略超 90 度)
+#define DEFAULT_TURN90_SCALE        0.90f   // 90 度原地旋轉比例校正 (精修於 0.88 與 0.91 之間)
 
 // --- 3. 控制週期與按鈕／倒數參數 ---
 #define CONTROL_INTERVAL_MS         10U     // 100 Hz 閉迴圈控制 (搭配 50 ms 滑動窗測速)
@@ -94,7 +94,7 @@ typedef struct {
 #define BUTTON_LONG_PRESS_MS        1000U   // 長按 >= 1 秒切換為圓形
 #define PRESTART_COUNTDOWN_MS       800U    // 放開按鈕後倒數 0.8 秒再歸零起跑，避免手指推歪車頭
 #define ACTIVE_BRAKE_MS             120U    // 結束或急停時短暫電磁煞車時間
-#define CORNER_DWELL_MS             20U     // 角點／終點極短停頓 (幾乎無縫接續下一段)
+#define CORNER_DWELL_MS             0U      // 角點零停頓，收斂即無縫接續下一段
 #define SEGMENT_SETTLE_TIMEOUT_MS   2500U   // 單段收斂逾時保護 (防卡死)
 #define RUN_TIMEOUT_MS              90000U  // 全程安全逾時 90 秒
 
@@ -112,13 +112,13 @@ typedef struct {
 #define CIRCLE_ACCEL_MM_S2          2000.0f // 圓形沿弧長極速加減速度
 #define MAX_TOTAL_SPEED_MM_S        920.0f  // 前饋 + 回授合成線速度上限
 #define POS_CORRECTION_LIMIT_MM_S   160.0f  // 位姿回授最大修正速度
-#define MIN_SETTLE_SPEED_MM_S       35.0f   // 終點微調最低克服靜摩擦速度
+#define MIN_SETTLE_SPEED_MM_S       65.0f   // 終點微調最低速度 (消除最後慢速爬行)
 #define MAX_ANGULAR_SPEED_RAD_S     1.60f   // 方形航向鎖定角速度上限
 #define CIRCLE_MAX_OMEGA_RAD_S      5.80f   // 圓形轉向角速度上限 (v/R + 修正量)
 #define MAX_WHEEL_RPM               280.0f  // 放寬單輪上限至 280 RPM，讓馬達能全開 100% PWM
 
 // --- 5. 收斂容差 ---
-#define POSITION_TOLERANCE_MM       15.0f   // 1.5 cm 位置收斂容差
+#define POSITION_TOLERANCE_MM       22.0f   // 2.2 cm 位置收斂容差 (加快角點銜接不爬行)
 #define HEADING_TOLERANCE_RAD       0.061f  // 約 3.5 度航向收斂容差
 
 // --- 6. 內環輪速 PID 與外環位姿 PID 參數 (皆含微分項指數低通濾波) ---
@@ -867,7 +867,7 @@ static uint8_t CheckSegmentSettled(float target_x_mm, float target_y_mm,
 static void UpdateSquareTrajectory(float dt, uint32_t now) {
 #if SQUARE_USE_TURN_90
     (void)dt;
-    if (segment_index >= 8U) {
+    if (segment_index >= 7U) {
         EnterBrakingStop("COMPLETE", now);
         return;
     }
