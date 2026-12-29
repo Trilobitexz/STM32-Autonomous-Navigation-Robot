@@ -22,31 +22,50 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+// --- 0. 競賽模式開關 ---
+// 1: 競賽模式 (不限 30 秒、不因 Flash 紀錄鎖車、B1 隨時可啟動/急停，適合比賽現場)
+// 0: 實驗記錄模式 (執行 30 秒後寫入 Flash Sector 7 供 MATLAB 下載)
+#define COMPETITION_MODE         1
+
 // --- 1. 感測器極性設定 ---
 // 1: Read_Track_Sensor() 回傳「黑線=0、白底=1」
 // 0: 若 sensor.c 內部已反相成「黑線=1、白底=0」，請改為 0
 #define TRACK_BLACK_IS_ZERO      1
 
 // --- 2. 速度與控制週期設定 ---
-#define BASE_RPM                 150.0f   // 直行基準轉速
+#define BASE_RPM                 240.0f  // 高速直行基準轉速 (過彎會依誤差自動微降速防蛇行)
 #define BASE_RPM_MIN             10.0f
-#define BASE_RPM_MAX             250.0f
-#define TURN_90_RPM              65.0f   // 90 度直角原地旋轉轉速
-#define RECOVER_RPM              60.0f   // 衝出線(全白)時的找線旋轉轉速
-#define AVOID_RPM                75.0f   // 避障橫移與前進轉速
+#define BASE_RPM_MAX             280.0f
+#define TURN_90_RPM              85.0f   // 90 度直角原地旋轉轉速
+#define RECOVER_RPM              95.0f   // 衝出線(全白)時的找線旋轉轉速
+#define AVOID_RPM                125.0f  // 避障橫移與前進轉速
+#define AVOID_REAR_STRAFE_SCALE  0.78f   // 避障橫移後輪平衡係數 (抑制後輪較快偏航)
+#define AVOID_STRAFE_RIGHT_FIRST 1       // 1 = 先往右(外側)閃避再左移回線，避免撞進內側方形賽道；0 = 先往左閃避
+#define LD2_GPIO_Port            GPIOA
+#define LD2_Pin                  GPIO_PIN_5
 
 // --- 3. 90 度轉彎微調參數 (單位: ms) ---
+// 外圈賽道皆為平滑圓弧與 S 彎，設為 0 避免壓到寬線時誤觸原地旋轉造成頓挫
+#define ENABLE_TURN_90_INTERCEPT 0
 #define TURN_90_NUDGE_MS         60      // 偵測到直角後先直走的時間 (對齊轉角)
-#define TURN_90_BLIND_MS         220     // 起轉盲區時間 (避免壓在舊線上提早結束)
+#define TURN_90_BLIND_MS         200     // 起轉盲區時間 (避免壓在舊線上提早結束)
 #define TURN_90_TIMEOUT_MS       1500    // 最長旋轉保護時間 (防卡死)
 
-// --- 4. 超音波避障設定 ---
+// --- 4. 超音波避障設定 (32cm 即時觸發 + 急切甩開 + 高速弧形繞回) ---
 #define ENABLE_ULTRASONIC_AVOID  1       // 1 = 開啟避障, 0 = 關閉
-#define AVOID_DIST_CM            18.0f   // 觸發避障距離 (cm)
-#define SONAR_INTERVAL_MS        80      // 每 80ms 測距一次 (避免回波重疊干擾)
-#define AVOID_STRAFE_MS          700     // 向左橫移閃避時間 (依障礙物寬度調整)
-#define AVOID_PASS_MS            900     // 前進繞過時間 (依障礙物長度調整)
-#define AVOID_RETURN_TIMEOUT_MS  1500    // 向右橫移找回黑線最長時間
+#define AVOID_DIST_CM            24.0f   // 24cm 觸發，避免太早切出導致提早彎回撞箱
+#define SONAR_INTERVAL_MS        50      // 每 50ms 測距一次
+#define AVOID_ARC_OUT_FAST_RPM   220.0f  // 第一段急切甩開：內側快輪
+#define AVOID_ARC_OUT_SLOW_RPM  -30.0f   // 第一段急切甩開：外側微反轉，瞬間把車頭甩離紙箱
+#define AVOID_ARC_OUT_PULSES     380     // 急切甩開脈衝數
+#define AVOID_ARC_BACK_FAST_RPM  230.0f  // 第二段高速弧形繞回：外側快輪
+#define AVOID_ARC_BACK_SLOW_RPM  45.0f   // 第二段高速弧形繞回：內側 45 RPM，讓弧線從紙箱後方繞回不切箱角
+#define AVOID_ARC_BACK_MIN_PULSES 450    // 繞回前 450 pulses 盲區，之後一壓到原黑線立即抓回
+#define AVOID_ARC_BACK_MAX_PULSES 1900   // 放寬繞回最大距離上限，避免還沒回到線就提早結束
+#define AVOID_ALIGN_PULSES       110     // 第三段壓線後溫和回正脈衝數 (柔順滑回黑線中心)
+#define AVOID_STRAFE_MS          1200    // 弧形切出安全逾時保護 (ms)
+#define AVOID_PASS_MS            2800    // 弧形繞回安全逾時保護 (ms)
+#define AVOID_RETURN_TIMEOUT_MS  1800    // 保留相容巨集
 #define TEST_RUN_DURATION_MS     30000U  // 按下 B1 後執行 30 秒
 #define PID_UPDATE_INTERVAL_MS   20U     // PID 控制週期目標值
 #define TELEMETRY_INTERVAL_MS    100U   // 記錄頻率 10 Hz
@@ -224,6 +243,8 @@ static float configured_base_rpm = BASE_RPM;
 static float telemetry_line_pid_output = 0.0f;
 static float telemetry_turn_command_rpm = 0.0f;
 static uint8_t telemetry_control_mode = CONTROL_MODE_UNKNOWN;
+// 自動偵測繞圈方向：積分 (右輪RPM - 左輪RPM) * dt；>= 0 為逆時針(CCW, 外側在右)，< 0 為順時針(CW, 外側在左)
+static float loop_dir_accumulator = 0.0f;
 static uint8_t Get_Normalized_Track(void);
 static uint8_t PID_Settings_May_Change(void);
 static void Print_PID_Settings(void);
@@ -252,7 +273,24 @@ int _write(int file, char *ptr, int len) {
     return len;
 }
 
-// 偵測藍色按鈕 (PC13) 按下事件（需穩定 30ms，不阻塞主迴圈）
+static void Init_Competition_GPIO(void) {
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+    GPIO_InitStruct.Pin = LD2_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
+
+    // Nucleo-F446RE 板載 B1 (PC13) 為外部上拉低電位觸發 (按下 = LOW)
+    GPIO_InitStruct.Pin = B1_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+}
+
+// 偵測藍色按鈕 (PC13) 按下事件（Active-Low，需穩定 30ms，不阻塞主迴圈）
 static uint8_t Check_Blue_Button_Pressed(void) {
     static uint8_t  initialized = 0U;
     static uint8_t  last_raw_state = 0U;
@@ -260,8 +298,8 @@ static uint8_t Check_Blue_Button_Pressed(void) {
     static uint8_t  armed = 0U;
     static uint32_t raw_state_since = 0U;
 
-    // Nucleo-F446RE B1 (PC13) is active-high: pressed = GPIO_PIN_SET.
-    uint8_t pressed = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_SET) ? 1U : 0U;
+    // Nucleo-F446RE B1 (PC13) is active-low: pressed = GPIO_PIN_RESET.
+    uint8_t pressed = (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET) ? 1U : 0U;
     uint32_t now = HAL_GetTick();
 
     // Capture the boot level without treating it as a press. Require a stable
@@ -428,29 +466,39 @@ static HAL_StatusTypeDef Invalidate_Flash_Log(void) {
     return status;
 }
 
-// 停車並將記錄保存到專用 Flash 區，等待 MATLAB 下載。
+// 停車 (競賽模式直接電磁煞車停止不鎖 Flash；實驗模式寫入 Flash 等 MATLAB 下載)
 static void Finish_Test_Run(void) {
     if (!car_running && run_log_ready) return;
     car_running = 0U;
+    Car_Active_Brake(1000U);
+    HAL_Delay(120U);
     Car_Stop();
     Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
     PID_Reset(&line_pid);
     Motor_PID_Reset();
+#if COMPETITION_MODE
+    run_log_ready = 0U;
+#else
     HAL_StatusTypeDef save_status = Save_Run_Log_To_Flash();
     run_log_ready = (save_status == HAL_OK) ? 1U : 0U;
     if (run_log_ready) {
         loaded_flash_version = FLASH_LOG_VERSION;
     }
     if (!run_log_ready) printf("#FLASH_ERROR,SAVE\r\n");
+#endif
 }
 
 static uint8_t Run_Time_Expired(void) {
     if (!car_running) return 1U;
+#if COMPETITION_MODE
+    return 0U;
+#else
     if ((HAL_GetTick() - run_started_tick) >= TEST_RUN_DURATION_MS) {
         Finish_Test_Run();
         return 1U;
     }
     return 0U;
+#endif
 }
 
 static size_t Append_Csv_Fixed2(char *buffer, size_t capacity, size_t used, float value) {
@@ -953,55 +1001,78 @@ static void Turn_90_Degree(int8_t dir) {
 }
 
 #if ENABLE_ULTRASONIC_AVOID
-// 麥克納姆輪橫移避障流程 (支援藍色按鈕隨時中斷)
-static void Obstacle_Avoidance_Routine(void) {
-    telemetry_line_pid_output = 0.0f;
-    telemetry_turn_command_rpm = 0.0f;
-    telemetry_control_mode = CONTROL_MODE_AVOID_BRAKE;
-    Car_Stop();
-    Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
-    Motor_PID_Reset();
-    if (!Run_PID_Delay(200)) return;
-
-    // 1. 向左橫移閃避 (FL:-, RL:+, FR:+, RR:-)
-    telemetry_control_mode = CONTROL_MODE_AVOID_STRAFE;
-    Car_Set_Target_RPM(-AVOID_RPM, AVOID_RPM, AVOID_RPM, -AVOID_RPM);
-    if (!Run_PID_Delay(AVOID_STRAFE_MS)) return;
-
-    // 2. 前進繞過障礙物
-    telemetry_control_mode = CONTROL_MODE_AVOID_PASS;
-    Car_Set_Target_RPM(AVOID_RPM, AVOID_RPM, AVOID_RPM, AVOID_RPM);
-    if (!Run_PID_Delay(AVOID_PASS_MS)) return;
-
-    // 3. 向右橫移直到重新壓到黑線 (FL:+, RL:-, FR:-, RR:+)
-    telemetry_control_mode = CONTROL_MODE_AVOID_RETURN;
-    Car_Set_Target_RPM(AVOID_RPM, -AVOID_RPM, -AVOID_RPM, AVOID_RPM);
+// 依編碼器累積脈衝數執行定距閉迴圈移動 (達 min_line_pulses 後壓到黑線即提早結束)
+static uint8_t Run_PID_Distance(int32_t target_pulses, uint32_t timeout_ms,
+                                uint8_t stop_on_line, int32_t min_line_pulses) {
+    Motor_Reset_Odom();
     uint32_t t_start = HAL_GetTick();
     uint32_t last_tick = t_start;
-    while ((HAL_GetTick() - t_start) < AVOID_RETURN_TIMEOUT_MS) {
+    while (Motor_Get_Avg_Abs_Pulses() < target_pulses &&
+           (HAL_GetTick() - t_start) < timeout_ms) {
         if (Check_Blue_Button_Pressed()) {
             Finish_Test_Run();
-            return;
+            return 0U;
         }
-        if (Run_Time_Expired()) return;
+        if (Run_Time_Expired()) return 0U;
         uint32_t now = HAL_GetTick();
         if (now - last_tick >= PID_UPDATE_INTERVAL_MS) {
             float actual_dt = (float)(now - last_tick) / 1000.0f;
             if (actual_dt > 0.05f) actual_dt = 0.02f;
             last_tick = now;
             Update_Motors_And_Log(actual_dt);
-            if (Get_Normalized_Track() != 0x00) {
+            if (stop_on_line &&
+                Motor_Get_Avg_Abs_Pulses() >= min_line_pulses &&
+                Get_Normalized_Track() != 0x00) {
                 break;
             }
         }
     }
+    return 1U;
+}
 
-    Car_Stop();
-    Car_Set_Target_RPM(0.0f, 0.0f, 0.0f, 0.0f);
-    Motor_PID_Reset();
-    telemetry_control_mode = CONTROL_MODE_AVOID_BRAKE;
-    if (!Run_PID_Delay(100)) return;
+// 高速零停頓「賽車超車 S 弧形繞障」(依自動偵測的 CW/CCW 方向固定往賽道外側繞過紙箱)
+static void Obstacle_Avoidance_Routine(void) {
+    telemetry_line_pid_output = 0.0f;
+    telemetry_turn_command_rpm = 0.0f;
 
+    // 判斷往哪一側才是賽道外側：
+    // CCW (逆時針, loop_dir_accumulator >= 0) -> 外側在右 (outward_right = 1)
+    // CW  (順時針, loop_dir_accumulator <  0) -> 外側在左 (outward_right = 0)
+    uint8_t outward_right = (loop_dir_accumulator >= -15.0f) ? 1U : 0U;
+
+    // 1. 高速弧形切出 (不停車，直接向右或向左弧線切到紙箱外側)
+    telemetry_control_mode = CONTROL_MODE_AVOID_STRAFE;
+    if (outward_right) {
+        // 往右弧線切出：左輪快、右輪慢
+        Car_Set_Target_Diff_RPM(AVOID_ARC_OUT_FAST_RPM, AVOID_ARC_OUT_SLOW_RPM);
+    } else {
+        // 往左弧線切出：右輪快、左輪慢
+        Car_Set_Target_Diff_RPM(AVOID_ARC_OUT_SLOW_RPM, AVOID_ARC_OUT_FAST_RPM);
+    }
+    if (!Run_PID_Distance(AVOID_ARC_OUT_PULSES, AVOID_STRAFE_MS, 0U, 0)) return;
+
+    // 2. 高速弧形繞過紙箱並切回原賽道 (過盲區後壓到黑線立刻無縫接回循跡)
+    telemetry_control_mode = CONTROL_MODE_AVOID_RETURN;
+    if (outward_right) {
+        // 往左弧線繞回原外圈黑線：左輪慢、右輪快
+        Car_Set_Target_Diff_RPM(AVOID_ARC_BACK_SLOW_RPM, AVOID_ARC_BACK_FAST_RPM);
+    } else {
+        // 往右弧線繞回原外圈黑線：左輪快、右輪慢
+        Car_Set_Target_Diff_RPM(AVOID_ARC_BACK_FAST_RPM, AVOID_ARC_BACK_SLOW_RPM);
+    }
+    if (!Run_PID_Distance(AVOID_ARC_BACK_MAX_PULSES, AVOID_PASS_MS,
+                          1U, AVOID_ARC_BACK_MIN_PULSES)) return;
+
+    // 3. 壓回原直線後溫和回正車頭 (柔順滑入循跡 PID，消除切換頓挫)
+    telemetry_control_mode = CONTROL_MODE_AVOID_PASS;
+    if (outward_right) {
+        Car_Set_Target_Diff_RPM(195.0f, 125.0f);
+    } else {
+        Car_Set_Target_Diff_RPM(125.0f, 195.0f);
+    }
+    if (!Run_PID_Distance(AVOID_ALIGN_PULSES, 300U, 0U, 0)) return;
+
+    // 4. 清除外環積分與微分狀態，平順接回高速循跡
     PID_Reset(&line_pid);
     last_line_error = 0.0f;
 }
@@ -1036,6 +1107,8 @@ int main(void)
   MX_USART2_UART_Init();
 
   /* USER CODE BEGIN 2 */
+  Init_Competition_GPIO();
+  Motor_Encoder_HW_Filter_Init(); // 啟用 TIM2~TIM5 硬體數位輸入濾波
   DWT_Init(); // 啟動微秒計時 (供超音波使用)
 
   // 1. 啟動 TIM1 四輪 PWM 輸出
@@ -1056,8 +1129,8 @@ int main(void)
       run_log_ready = 1U;
   }
 
-  // 4. 初始化外環循跡 PID (輸出限幅允許急彎內側輪反轉)
-  PID_Init(&line_pid, 40.0f, 0.5f, 1.0f, 20.0f, 120.0f);
+  // 4. 初始化外環循跡 PID (輸出限幅允許 240 RPM 高速過彎內側輪減速/反轉)
+  PID_Init(&line_pid, 50.0f, 0.5f, 1.4f, 20.0f, 180.0f);
   PID_Set_Derivative_Filter_Tau(&line_pid, LINE_D_FILTER_TAU_S);
 
   uint32_t last_pid_tick = HAL_GetTick();
@@ -1080,11 +1153,17 @@ int main(void)
       if (Check_Blue_Button_Pressed()) {
           if (car_running) {
               Finish_Test_Run();
-          } else if (!run_log_ready) {
+          } else if (COMPETITION_MODE || !run_log_ready) {
+#if COMPETITION_MODE
+              // 競賽模式：不擦除 Flash、不受 ACK 鎖定，給 0.5 秒放手緩衝後起跑
+              HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);
+              HAL_Delay(500U);
+#else
               if (Erase_Flash_Log_Sector() != HAL_OK) {
                   printf("#FLASH_ERROR,ERASE\r\n");
                   continue;
               }
+#endif
               run_log_count = 0U;
               car_running = 1U;
               run_started_tick = HAL_GetTick();
@@ -1096,6 +1175,7 @@ int main(void)
               telemetry_control_mode = CONTROL_MODE_UNKNOWN;
               telemetry_line_pid_output = 0.0f;
               telemetry_turn_command_rpm = 0.0f;
+              loop_dir_accumulator = 0.0f;
               PID_Reset(&line_pid);
               Motor_PID_Reset();
 #if ENABLE_ULTRASONIC_AVOID
@@ -1105,11 +1185,15 @@ int main(void)
           }
       }
 
-      // 停止狀態下鎖住四輪不動作
+      // 停止狀態下鎖住四輪不動作，綠燈 LD2 慢閃心跳
       if (!car_running) {
           Car_Stop();
+          HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin,
+                            ((HAL_GetTick() % 2000U) < 100U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
           continue;
       }
+      HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin,
+                        ((HAL_GetTick() % 400U) < 200U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
       uint32_t now = HAL_GetTick();
 
@@ -1134,7 +1218,7 @@ int main(void)
               obstacle_hits = 0;
           }
 
-          if (obstacle_hits >= 2) {
+          if (obstacle_hits >= 1) {
               obstacle_hits = 0;
               Obstacle_Avoidance_Routine();
               last_pid_tick   = HAL_GetTick();
@@ -1154,8 +1238,19 @@ int main(void)
           // 讀取並標準化 5 路循跡 (黑=1, 白=0)
           uint8_t trk = Get_Normalized_Track();
 
+          // 0. 交叉口 / 十字路口 (全黑 11111)：平順直行通過，不誤觸 90 度轉彎
+          if (trk == 0x1F) {
+              float cross_rpm = configured_base_rpm * 0.85f;
+              telemetry_control_mode = CONTROL_MODE_LINE_PID;
+              telemetry_line_pid_output = 0.0f;
+              telemetry_turn_command_rpm = 0.0f;
+              Car_Set_Target_RPM(cross_rpm, cross_rpm, cross_rpm, cross_rpm);
+              Update_Motors_And_Log(actual_dt);
+              continue;
+          }
+#if ENABLE_TURN_90_INTERCEPT
           // A. 攔截左 90 度直角：11100 (0x1C) 或 11110 (0x1E)
-          if (trk == 0x1C || trk == 0x1E) {
+          else if (trk == 0x1C || trk == 0x1E) {
               telemetry_control_mode = CONTROL_MODE_TURN_NUDGE;
               telemetry_line_pid_output = 0.0f;
               Turn_90_Degree(-1);
@@ -1170,6 +1265,7 @@ int main(void)
               last_pid_tick = HAL_GetTick();
               continue;
           }
+#endif
           // C. 衝出黑線 (全白 00000)：依衝出前最後誤差方向原地找回黑線
           else if (trk == 0x00) {
               telemetry_control_mode = CONTROL_MODE_LINE_RECOVERY;
@@ -1189,18 +1285,29 @@ int main(void)
               continue;
           }
 
-          // D. 一般直線與緩彎：串級 PID 控制
+          // D. 一般直線與緩彎：串級 PID 控制 + 彎道自適應降速 (提升過彎平滑度)
           float error = Get_Line_Error(trk, &last_line_error);
           float turn_rpm = PID_Compute(&line_pid, error, actual_dt);
           telemetry_control_mode = CONTROL_MODE_LINE_PID;
           telemetry_line_pid_output = turn_rpm;
           telemetry_turn_command_rpm = turn_rpm;
 
-          float left_target  = configured_base_rpm + turn_rpm;
-          float right_target = configured_base_rpm - turn_rpm;
+          float curve_scale = 1.0f - 0.14f * fabsf(error);
+          if (curve_scale < 0.68f) curve_scale = 0.68f;
+          float effective_base = configured_base_rpm * curve_scale;
+
+          float left_target  = effective_base + turn_rpm;
+          float right_target = effective_base - turn_rpm;
 
           Car_Set_Target_RPM(left_target, left_target, right_target, right_target);
           Update_Motors_And_Log(actual_dt);
+
+          // 累積編碼器左右輪速差以自動判別目前為逆時針(>=0)或順時針(<0)繞行外圈
+          float yaw_proxy = (Motor_Get_Wheel_RPM(3U) + Motor_Get_Wheel_RPM(4U)) -
+                            (Motor_Get_Wheel_RPM(1U) + Motor_Get_Wheel_RPM(2U));
+          loop_dir_accumulator += yaw_proxy * actual_dt;
+          if (loop_dir_accumulator > 500.0f) loop_dir_accumulator = 500.0f;
+          else if (loop_dir_accumulator < -500.0f) loop_dir_accumulator = -500.0f;
       }
   }
   /* USER CODE END WHILE */
