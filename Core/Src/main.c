@@ -33,11 +33,11 @@
 #define TRACK_BLACK_IS_ZERO      1
 
 // --- 2. 速度與控制週期設定 ---
-#define BASE_RPM                 240.0f  // 高速直行基準轉速 (過彎會依誤差自動微降速防蛇行)
+#define BASE_RPM                 245.0f  // 競賽全速直行基準轉速 (搭配高過彎下限，過彎不降速頓挫)
 #define BASE_RPM_MIN             10.0f
 #define BASE_RPM_MAX             280.0f
 #define TURN_90_RPM              85.0f   // 90 度直角原地旋轉轉速
-#define RECOVER_RPM              95.0f   // 衝出線(全白)時的找線旋轉轉速
+#define RECOVER_RPM              115.0f  // 衝出線(全白)時的找線旋轉轉速
 #define AVOID_RPM                125.0f  // 避障橫移與前進轉速
 #define AVOID_REAR_STRAFE_SCALE  0.78f   // 避障橫移後輪平衡係數 (抑制後輪較快偏航)
 #define AVOID_STRAFE_RIGHT_FIRST 1       // 1 = 先往右(外側)閃避再左移回線，避免撞進內側方形賽道；0 = 先往左閃避
@@ -62,7 +62,8 @@
 #define AVOID_ARC_BACK_SLOW_RPM  45.0f   // 第二段高速弧形繞回：內側 45 RPM，讓弧線從紙箱後方繞回不切箱角
 #define AVOID_ARC_BACK_MIN_PULSES 450    // 繞回前 450 pulses 盲區，之後一壓到原黑線立即抓回
 #define AVOID_ARC_BACK_MAX_PULSES 1900   // 放寬繞回最大距離上限，避免還沒回到線就提早結束
-#define AVOID_ALIGN_PULSES       110     // 第三段壓線後溫和回正脈衝數 (柔順滑回黑線中心)
+#define AVOID_ALIGN_PULSES       45      // 第三段壓線後短距回正脈衝數 (提早交回循跡 PID，避免衝過頭)
+#define AVOID_COOLDOWN_MS        1500U   // 避障完成後冷卻時間 (ms)，防止剛切回黑線就二次誤觸發
 #define AVOID_STRAFE_MS          1200    // 弧形切出安全逾時保護 (ms)
 #define AVOID_PASS_MS            2800    // 弧形繞回安全逾時保護 (ms)
 #define AVOID_RETURN_TIMEOUT_MS  1800    // 保留相容巨集
@@ -1063,18 +1064,18 @@ static void Obstacle_Avoidance_Routine(void) {
     if (!Run_PID_Distance(AVOID_ARC_BACK_MAX_PULSES, AVOID_PASS_MS,
                           1U, AVOID_ARC_BACK_MIN_PULSES)) return;
 
-    // 3. 壓回原直線後溫和回正車頭 (柔順滑入循跡 PID，消除切換頓挫)
+    // 3. 壓回原直線後短距降速回正車頭，並提早交回循跡 PID 避免衝過黑線
     telemetry_control_mode = CONTROL_MODE_AVOID_PASS;
     if (outward_right) {
-        Car_Set_Target_Diff_RPM(195.0f, 125.0f);
+        Car_Set_Target_Diff_RPM(155.0f, 65.0f);
     } else {
-        Car_Set_Target_Diff_RPM(125.0f, 195.0f);
+        Car_Set_Target_Diff_RPM(65.0f, 155.0f);
     }
-    if (!Run_PID_Distance(AVOID_ALIGN_PULSES, 300U, 0U, 0)) return;
+    if (!Run_PID_Distance(AVOID_ALIGN_PULSES, 220U, 0U, 0)) return;
 
-    // 4. 清除外環積分與微分狀態，平順接回高速循跡
+    // 4. 清除外環積分與微分狀態，並預設回正方向誤差（萬一衝過線會立刻往回找線，不會直衝）
     PID_Reset(&line_pid);
-    last_line_error = 0.0f;
+    last_line_error = outward_right ? 1.5f : -1.5f;
 }
 #endif
 
@@ -1124,18 +1125,19 @@ int main(void)
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL); // RR
 
   // 3. 初始化內環四輪轉速 PID
-  Motor_PID_Init(4.0f, 6.5f, 0.02f);
+  Motor_PID_Init(6.0f, 6.5f, 0.02f);
   if (Load_Flash_Log()) {
       run_log_ready = 1U;
   }
 
-  // 4. 初始化外環循跡 PID (輸出限幅允許 240 RPM 高速過彎內側輪減速/反轉)
-  PID_Init(&line_pid, 50.0f, 0.5f, 1.4f, 20.0f, 180.0f);
+  // 4. 初始化外環循跡 PID (高速過彎保持高均速，提高 Kp/Kd 與輸出限幅讓內側輪快速咬彎)
+  PID_Init(&line_pid, 58.0f, 0.5f, 3.2f, 20.0f, 210.0f);
   PID_Set_Derivative_Filter_Tau(&line_pid, LINE_D_FILTER_TAU_S);
 
   uint32_t last_pid_tick = HAL_GetTick();
 #if ENABLE_ULTRASONIC_AVOID
   uint32_t last_sonar_tick = HAL_GetTick();
+  uint32_t avoid_cooldown_until = 0U;
   uint8_t  obstacle_hits   = 0;
 #endif
 
@@ -1180,6 +1182,7 @@ int main(void)
               Motor_PID_Reset();
 #if ENABLE_ULTRASONIC_AVOID
               last_sonar_tick = run_started_tick;
+              avoid_cooldown_until = 0U;
               obstacle_hits   = 0;
 #endif
           }
@@ -1218,11 +1221,13 @@ int main(void)
               obstacle_hits = 0;
           }
 
-          if (obstacle_hits >= 1) {
+          if (obstacle_hits >= 1 &&
+              (avoid_cooldown_until == 0U || (int32_t)(now - avoid_cooldown_until) >= 0)) {
               obstacle_hits = 0;
               Obstacle_Avoidance_Routine();
               last_pid_tick   = HAL_GetTick();
               last_sonar_tick = last_pid_tick;
+              avoid_cooldown_until = last_pid_tick + AVOID_COOLDOWN_MS;
               continue;
           }
       }
@@ -1292,8 +1297,8 @@ int main(void)
           telemetry_line_pid_output = turn_rpm;
           telemetry_turn_command_rpm = turn_rpm;
 
-          float curve_scale = 1.0f - 0.14f * fabsf(error);
-          if (curve_scale < 0.68f) curve_scale = 0.68f;
+          float curve_scale = 1.0f - 0.10f * fabsf(error);
+          if (curve_scale < 0.78f) curve_scale = 0.78f;
           float effective_base = configured_base_rpm * curve_scale;
 
           float left_target  = effective_base + turn_rpm;

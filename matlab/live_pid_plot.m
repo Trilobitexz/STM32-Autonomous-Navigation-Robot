@@ -5,6 +5,7 @@ closePidPlotFigures();
 
 portName = "COM3";
 baudRate = 115200;
+enableInteractivePidConfig = false; % 設為 true 才會在匯出後跳出互動式 PID 快速修改提示
 outputDir = 'C:\我的\大學\大三上\自主專題\PID測試資料';
 if ~isfolder(outputDir)
     [created, message] = mkdir(outputDir);
@@ -45,8 +46,12 @@ while ~startsWith(response, "#DUMP_BEGIN,")
     if startsWith(response, "#CONFIG,")
         configLine = response;
     elseif response == "#DUMP_ERROR,NO_DATA"
-        disp("No saved STM32 run is pending; configure settings for the next run.");
-        configureNextRunPid(device, portName, availablePortsText);
+        if enableInteractivePidConfig
+            disp("No saved STM32 run is pending; configure settings for the next run.");
+            configureNextRunPid(device, portName, availablePortsText);
+        else
+            disp("No saved STM32 run is pending.");
+        end
         clear device;
         return;
     elseif startsWith(response, "#DUMP_ERROR,")
@@ -296,7 +301,9 @@ fprintf("Saved 300 DPI PNGs:\n%s\n%s\n%s\n", linePng, wheelPng, trajectoryPng);
 fprintf("Appended run %s to:\n%s\n", runId, csvPath);
 disp("STM32 log acknowledged after PNG and CSV export.");
 
-configureNextRunPid(device, portName, availablePortsText);
+if enableInteractivePidConfig
+    configureNextRunPid(device, portName, availablePortsText);
+end
 clear device;
 end
 
